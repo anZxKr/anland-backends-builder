@@ -41,6 +41,10 @@ jobs:
               cd /work/producers/niri
               cp -a Fedora44_v5 Fedora45_v5
               sed -i "s/VERSION_ID == 44/VERSION_ID == 45/; s/Fedora 44/Fedora 45/g" Fedora45_v5/build.sh
+              # Locally-built RPMs are unsigned; rpm -K expects a GPG signature.
+              # Verify digests only, ignore the missing signature.
+              sed -i 's/fedora_run rpm -K "\$file"/fedora_run rpm -K --nosignature "\$file"/' Fedora45_v5/build.sh
+              grep -n 'rpm -K' Fedora45_v5/build.sh
               chown -R builder:builder Fedora45_v5
               su - builder -c "
                 export HOME=/home/builder
