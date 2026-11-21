@@ -1,4 +1,4 @@
-name: Build niri-anland (Fedora 45 aarch64)
+name: Build niri-anland (exact Droidspaces Fedora 45 rootfs, aarch64)
 
 on:
   workflow_dispatch:
@@ -15,14 +15,22 @@ jobs:
           path: anland
 
       - name: Install podman
-        run: sudo apt-get update && sudo apt-get install -y podman
+        run: sudo apt-get update && sudo apt-get install -y podman curl
 
-      - name: Build in Fedora 45 container
+      - name: Download exact Fedora 45 aarch64 rootfs (Droidspaces mirror)
+        run: |
+          URL='https://images.linuxcontainers.org/images/fedora/45/arm64/default/20261117_20%3A33/rootfs.tar.xz'
+          SHA='dd394806e0a7d933feca226293a9a621ea99ef5d5dca1ecb1a6229b178b76ac8'
+          curl -fsSL "$URL" -o /tmp/fedora45-rootfs.tar.xz
+          echo "$SHA  /tmp/fedora45-rootfs.tar.xz" | sha256sum -c -
+          sudo podman import /tmp/fedora45-rootfs.tar.xz fedora45-lxc
+
+      - name: Build in the exact rootfs container
         run: |
           sudo podman run --rm -it \
             -v "$PWD/anland":/work:z \
             -w /work \
-            fedora:45 \
+            fedora45-lxc \
             bash -lc '
               set -e
               dnf -y install git sudo
