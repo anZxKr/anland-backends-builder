@@ -133,15 +133,21 @@ jobs:
               id builder >/dev/null 2>&1 || useradd -m -s /bin/bash builder
               echo "builder ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/builder
               chmod 440 /etc/sudoers.d/builder
-              mkdir -p /home/builder/.cache
-              chown -R builder:builder /work /home/builder/.cache
+              mkdir -p /home/builder/.local/state /home/builder/.config /home/builder/.cache/state
+              chown builder:builder /home/builder
+              chown -R builder:builder /home/builder/.local /home/builder/.config /home/builder/.cache
+              printf "%s\n" "#!/bin/bash" "args=()" "for a in \"\$@\"; do" "  [[ \$a == --source ]] && a=--srpm" "  args+=(\"\$a\")" "done" "exec /usr/bin/dnf \"\${args[@]}\"" > /usr/local/bin/dnf
+              chmod 755 /usr/local/bin/dnf
               if [[ "$TARGET" == "niri-noforce" ]]; then
                 DIR=/work/producers/niri/Fedora45_v5
               else
                 DIR=/work/producers/hyprland/Fedora45_v5
               fi
+              chown -R builder:builder "$DIR"
               su - builder -c "
                 export HOME=/home/builder
+                export XDG_CACHE_HOME=/home/builder/.cache
+                export XDG_STATE_HOME=/home/builder/.cache/state
                 cd $DIR
                 if [[ \"$TARGET\" == \"hyprland\" ]]; then
                   ANLAND_STAGE=check bash build.sh
