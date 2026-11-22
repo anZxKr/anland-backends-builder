@@ -1,4 +1,4 @@
-name: Build niri-anland (GPU staging: always submit fd=-1, Fedora 45 aarch64)
+name: 'Build niri-anland - GPU staging always submit fd=-1 - Fedora 45 aarch64'
 
 on:
   workflow_dispatch:
