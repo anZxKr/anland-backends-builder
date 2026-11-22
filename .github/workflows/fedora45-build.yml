@@ -28,6 +28,10 @@ jobs:
           ref: legacy
           path: anland
 
+      - uses: actions/checkout@v4
+        with:
+          path: builder
+
       - name: Prepare niri noforce recipe
         if: env.TARGET == 'niri-noforce'
         run: |
@@ -49,6 +53,9 @@ jobs:
       - name: Prepare hyprland recipe
         if: env.TARGET == 'hyprland'
         run: |
+          PATCH="$GITHUB_WORKSPACE/builder/patches/hyprland-live-target.patch"
+          git -C anland apply --check "$PATCH"
+          git -C anland apply "$PATCH"
           cd anland/producers/hyprland
           cp -a Fedora44_v5 Fedora45_v5
           cp -L Fedora45_v5/sources.json Fedora45_v5/sources.json.new

@@ -1,0 +1,58 @@
+diff --git a/producers/hyprland/anland_backend/aquamarine/src/backend/anland/AnlandAllocator.cpp b/producers/hyprland/anland_backend/aquamarine/src/backend/anland/AnlandAllocator.cpp
+index ecc858a..1749acf 100644
+--- a/producers/hyprland/anland_backend/aquamarine/src/backend/anland/AnlandAllocator.cpp
++++ b/producers/hyprland/anland_backend/aquamarine/src/backend/anland/AnlandAllocator.cpp
+@@ -38,10 +38,10 @@ CSharedPointer<IBuffer> CAnlandAllocator::acquire(const SAllocatorBufferParams&
+ CSharedPointer<IBuffer> CAnlandAllocator::nextBuffer(int* age) {
+     if (age) *age = 0;
+     auto owner = m_owner.lock();
+-    if (!owner || owner->m_lost || !owner->m_output || !owner->m_output->m_rendering)
++    if (!owner || owner->m_lost || !owner->m_output)
+         return nullptr;
+-    const auto& target = owner->m_output->m_renderTarget;
+-    if (target.generation != generation || target.index >= buffers.size())
++    anland_de_target_t target = {};
++    if (!owner->m_output->refreshTarget(target) || target.generation != generation || target.index >= buffers.size())
+         return nullptr;
+     const auto buffer = buffers[target.index];
+     if (buffer->backendPinCount())
+diff --git a/producers/hyprland/anland_backend/aquamarine/src/backend/anland/AnlandOutput.cpp b/producers/hyprland/anland_backend/aquamarine/src/backend/anland/AnlandOutput.cpp
+index ea8d0de..b80c0fa 100644
+--- a/producers/hyprland/anland_backend/aquamarine/src/backend/anland/AnlandOutput.cpp
++++ b/producers/hyprland/anland_backend/aquamarine/src/backend/anland/AnlandOutput.cpp
+@@ -58,6 +58,13 @@ bool CAnlandOutput::resetForSession() {
+     return true;
+ }
+ 
++bool CAnlandOutput::refreshTarget(anland_de_target_t& target) {
++    auto owner = m_backend.lock();
++    if (!owner || !owner->m_public || anland_de_backend_get_writable_target(owner->m_public, &target) != 0 || !targetAvailable(target)) return false;
++    m_renderTarget = target;
++    return true;
++}
++
+ void CAnlandOutput::updateMode(bool forceNotification) {
+     auto owner = m_backend.lock();
+     if (!owner || !owner->m_width || !owner->m_height) return;
+@@ -144,8 +151,7 @@ bool CAnlandOutput::commit() {
+     if (!owner->m_public || owner->m_lost || m_releaseFault || !test()) return false;
+     auto buffer = dynamicPointerCast<CAnlandBuffer>(pending.buffer);
+     anland_de_target_t current = {};
+-    if (!buffer || !m_rendering || m_commitID || buffer->m_generation != m_renderTarget.generation || buffer->m_slot != m_renderTarget.index ||
+-        anland_de_backend_get_writable_target(owner->m_public, &current) != 0 || current.generation != m_renderTarget.generation || current.index != m_renderTarget.index) {
++    if (!buffer || m_commitID || !refreshTarget(current) || buffer->m_generation != current.generation || buffer->m_slot != current.index) {
+         m_rendering = false; m_repaint = true; return false;
+     }
+     int fence = pending.explicitInFence;
+diff --git a/producers/hyprland/anland_backend/aquamarine/src/backend/anland/AnlandOutput.hpp b/producers/hyprland/anland_backend/aquamarine/src/backend/anland/AnlandOutput.hpp
+index c4e02b7..bbc1762 100644
+--- a/producers/hyprland/anland_backend/aquamarine/src/backend/anland/AnlandOutput.hpp
++++ b/producers/hyprland/anland_backend/aquamarine/src/backend/anland/AnlandOutput.hpp
+@@ -17,6 +17,7 @@ namespace Aquamarine {
+         bool destroy() override;
+         void onEvent(const anland_scene_event_t& event);
+         void updateMode(bool forceNotification = false);
++        bool refreshTarget(anland_de_target_t& target);
+         bool resetForSession();
+         void retryReleases();
+         std::vector<int> releaseFDs() const;
