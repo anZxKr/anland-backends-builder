@@ -1,0 +1,82 @@
+name: Build niri-anland (no-fence GPU staging, Fedora 45 aarch64)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: NEURAX-FX/anland
+          ref: legacy
+          path: anland
+
+      - name: Apply no-fence GPU staging patch
+        run: |
+          python3 - <<'PY'
+          p = 'anland/producers/niri/Fedora44_v5/niri/mod.rs'
+          s = open(p).read()
+          old = '''            if (drew || release.is_some()) && fence.is_none() {
+                warn!("anland: GPU staging fence export failed; retiring slot");
+                self.client.drop_session();
+                self.on_session_lost(niri);
+                return RenderResult::Skipped;
+            }
+            fence'''
+          new = '''            if fence.is_none() {
+                /* G52/kbase JM cannot export a SYNC_FD fence. The consumer
+                 * handles fd == -1 by skipping the fence import, so submit
+                 * the frame anyway instead of killing the session. */
+                warn!("anland: GPU staging fence export failed; submitting without fence");
+            }
+            fence'''
+          assert s.count(old) == 1, 'fence retirement block not found'
+          open(p, 'w').write(s.replace(old, new))
+          print('no-fence patch applied')
+          PY
+
+      - name: Install podman
+        run: sudo apt-get update && sudo apt-get install -y podman curl
+
+      - name: Download exact Fedora 45 aarch64 rootfs (Droidspaces mirror)
+        run: |
+          URL='https://images.linuxcontainers.org/images/fedora/45/arm64/default/20261117_20%3A33/rootfs.tar.xz'
+          SHA='dd394806e0a7d933feca226293a9a621ea99ef5d5dca1ecb1a6229b178b76ac8'
+          curl -fsSL "$URL" -o /tmp/fedora45-rootfs.tar.xz
+          echo "$SHA  /tmp/fedora45-rootfs.tar.xz" | sha256sum -c -
+          sudo podman import /tmp/fedora45-rootfs.tar.xz fedora45-lxc
+
+      - name: Build in the exact rootfs container
+        run: |
+          sudo podman run --rm -it \
+            -v "$PWD/anland":/work:z \
+            -w /work \
+            fedora45-lxc \
+            bash -lc '
+              set -e
+              dnf -y install git sudo
+              useradd -m -s /bin/bash builder
+              echo "builder ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/builder
+              chmod 440 /etc/sudoers.d/builder
+              chown -R builder:builder /work
+              cd /work/producers/niri
+              cp -a Fedora44_v5 Fedora45_v5
+              sed -i "s/VERSION_ID == 44/VERSION_ID == 45/; s/Fedora 44/Fedora 45/g" Fedora45_v5/build.sh
+              sed -i "s|fedora_run rpm -K |fedora_run rpm -K --nosignature |" Fedora45_v5/build.sh
+              grep -n "rpm -K" Fedora45_v5/build.sh
+              chown -R builder:builder Fedora45_v5
+              su - builder -c "
+                export HOME=/home/builder
+                cd /work/producers/niri/Fedora45_v5
+                ANLAND_STAGE=build ANLAND_WITH_DEPS=1 JOBS=4 bash build.sh
+              "
+            '
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: niri-anland-fedora45-nofence
+          path: anland/producers/niri/Fedora45_v5/artifacts/
