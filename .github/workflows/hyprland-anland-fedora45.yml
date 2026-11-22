@@ -1,0 +1,59 @@
+name: 'Build hyprland-anland - Fedora 45 aarch64'
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: NEURAX-FX/anland
+          ref: legacy
+          path: anland
+
+      - name: Install podman
+        run: sudo apt-get update && sudo apt-get install -y podman curl
+
+      - name: Download exact Fedora 45 aarch64 rootfs (Droidspaces mirror)
+        run: |
+          URL='https://images.linuxcontainers.org/images/fedora/45/arm64/default/20261117_20%3A33/rootfs.tar.xz'
+          SHA='dd394806e0a7d933feca226293a9a621ea99ef5d5dca1ecb1a6229b178b76ac8'
+          curl -fsSL "$URL" -o /tmp/fedora45-rootfs.tar.xz
+          echo "$SHA  /tmp/fedora45-rootfs.tar.xz" | sha256sum -c -
+          sudo podman import /tmp/fedora45-rootfs.tar.xz fedora45-lxc
+
+      - name: Build in the exact rootfs container
+        run: |
+          sudo podman run --rm -it \
+            -v "$PWD/anland":/work:z \
+            -w /work \
+            fedora45-lxc \
+            bash -lc '
+              set -e
+              dnf -y install git sudo
+              useradd -m -s /bin/bash builder
+              echo "builder ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/builder
+              chmod 440 /etc/sudoers.d/builder
+              chown -R builder:builder /work
+              cd /work/producers/hyprland
+              cp -a Fedora44_v5 Fedora45_v5
+              sed -i "s/44/45/g" Fedora45_v5/build.sh
+              sed -i "s|fedora_run rpm -K |fedora_run rpm -K --nosignature |" Fedora45_v5/build.sh
+              grep -nE "rpm -K|VERSION_ID" Fedora45_v5/build.sh
+              chown -R builder:builder Fedora45_v5
+              su - builder -c "
+                export HOME=/home/builder
+                cd /work/producers/hyprland/Fedora45_v5
+                ANLAND_STAGE=check bash build.sh
+                ANLAND_STAGE=build ANLAND_WITH_DEPS=1 JOBS=4 bash build.sh
+              "
+            '
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: hyprland-anland-fedora45
+          path: anland/producers/hyprland/Fedora45_v5/artifacts/
