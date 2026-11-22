@@ -157,6 +157,7 @@ jobs:
             '
 
       - name: Upload artifacts
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: ${{ env.TARGET }}-fedora45
@@ -164,3 +165,4 @@ jobs:
             anland/producers/niri/Fedora45_v5/artifacts/
             anland/producers/hyprland/Fedora45_v5/artifacts/
           if-no-files-found: ignore
+          retention-days: 7
