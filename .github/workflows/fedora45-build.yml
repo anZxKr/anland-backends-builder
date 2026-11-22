@@ -1,0 +1,160 @@
+name: 'Build Anland desktop - Fedora 45 aarch64'
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: 'Desktop to build'
+        required: true
+        default: 'niri-noforce'
+        type: choice
+        options:
+          - niri-noforce
+          - hyprland
+
+env:
+  TARGET: ${{ github.event.inputs.target || 'niri-noforce' }}
+  ROOTFS_URL: 'https://images.linuxcontainers.org/images/fedora/45/arm64/default/20261117_20%3A33/rootfs.tar.xz'
+  ROOTFS_SHA: 'dd394806e0a7d933feca226293a9a621ea99ef5d5dca1ecb1a6229b178b76ac8'
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: NEURAX-FX/anland
+          ref: legacy
+          path: anland
+
+      - name: Prepare niri noforce recipe
+        if: env.TARGET == 'niri-noforce'
+        run: |
+          cd anland/producers/niri
+          python3 - <<'PY'
+          p = 'Fedora44_v5/niri/mod.rs'
+          s = open(p).read()
+          old = '        let fence = if gpu_staging && (!drew || !force_sync) {\n            let fence = if drew { sync.export() } else { release.as_ref().and_then(|f| f.export().ok()) };\n            if (drew || release.is_some()) && fence.is_none() {\n                warn!("anland: GPU staging fence export failed; retiring slot");\n                self.client.drop_session();\n                self.on_session_lost(niri);\n                return RenderResult::Skipped;\n            }\n            fence'
+          new = '        let fence = if gpu_staging {\n            /* G52/kbase JM cannot export a real cross-process SYNC_FD. The ICD\n             * workaround hands back a reused/stale Android sync_file, which the\n             * consumer may reject. It explicitly handles fd == -1, so always\n             * submit without a fence instead of sending a bogus one. */\n            warn!("anland: GPU staging submit WITHOUT fence (noforce build)");\n            None'
+          assert s.count(old) == 1, 'GPU staging fence block not found'
+          open(p, 'w').write(s.replace(old, new))
+          print('noforce patch applied')
+          PY
+          cp -a Fedora44_v5 Fedora45_v5
+          sed -i "s/44/45/g" Fedora45_v5/build.sh
+          sed -i "s|fedora_run rpm -K |fedora_run rpm -K --nosignature |" Fedora45_v5/build.sh
+          grep -nE "rpm -K|VERSION_ID" Fedora45_v5/build.sh
+
+      - name: Prepare hyprland recipe
+        if: env.TARGET == 'hyprland'
+        run: |
+          cd anland/producers/hyprland
+          cp -a Fedora44_v5 Fedora45_v5
+          cp -L Fedora45_v5/sources.json Fedora45_v5/sources.json.new
+          mv Fedora45_v5/sources.json.new Fedora45_v5/sources.json
+          python3 - <<'PY'
+          from pathlib import Path
+          import hashlib, json
+
+          recipe = Path('Fedora45_v5')
+
+          hp = recipe / 'hyprland.patch'
+          lines = hp.read_text().splitlines(keepends=True)
+          assert lines[8].startswith('-pkg_search_module(LUA')
+          assert lines[9].startswith('+pkg_search_module(LUA') and 'lua54' in lines[9]
+          del lines[2:13]
+          hp.write_text(''.join(lines))
+
+          gp = recipe / 'hyprgrass.patch'
+          lines = gp.read_text().splitlines(keepends=True)
+          assert lines[6].strip() == "-dependency('lua')" or lines[6].strip() == "-  dependency('lua')"
+          assert lines[7].strip().startswith("+dependency('lua', version") or lines[7].strip().startswith("+  dependency('lua', version")
+          del lines[0:11]
+          gp.write_text(''.join(lines))
+
+          sp = recipe / 'sources.json'
+          data = json.loads(sp.read_text())
+          for name in ('hyprland', 'hyprgrass'):
+              f = recipe / (name + '.patch')
+              data['patches'][name + '.patch'] = hashlib.sha256(f.read_bytes()).hexdigest()
+          sp.write_text(json.dumps(data, indent=2) + '\n')
+          print('Lua 5.5 restored; patch checksums refreshed')
+          PY
+          sed -i "s/44/45/g" Fedora45_v5/build.sh
+          sed -i "s|fedora_run rpm -K |fedora_run rpm -K --nosignature |" Fedora45_v5/build.sh
+          grep -nE "rpm -K|VERSION_ID|lua5[45]" Fedora45_v5/build.sh Fedora45_v5/hyprland.patch Fedora45_v5/hyprgrass.patch | head -10 || true
+
+      - name: Cache Fedora 45 rootfs
+        id: cache-rootfs
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/fedora45-rootfs.tar.xz
+          key: fedora45-rootfs-20261117-dd394806e0a7
+
+      - name: Download rootfs when not cached
+        if: steps.cache-rootfs.outputs.cache-hit != 'true'
+        run: curl -fsSL "$ROOTFS_URL" -o "$RUNNER_TEMP/fedora45-rootfs.tar.xz"
+
+      - name: Verify rootfs checksum
+        run: echo "$ROOTFS_SHA  $RUNNER_TEMP/fedora45-rootfs.tar.xz" | sha256sum -c -
+
+      - name: Cache DNF and build state
+        uses: actions/cache@v4
+        with:
+          path: |
+            .cache/dnf
+            .cache/anland-build
+          key: fedora45-${{ env.TARGET }}-${{ hashFiles('anland/producers/**', 'anland/common/**', 'anland/libdisplay_producer/**') }}
+          restore-keys: |
+            fedora45-${{ env.TARGET }}-
+
+      - name: Prepare cache directories
+        run: mkdir -p .cache/dnf .cache/anland-build
+
+      - name: Install podman
+        run: sudo apt-get update && sudo apt-get install -y podman curl
+
+      - name: Import rootfs into podman
+        run: sudo podman import "$RUNNER_TEMP/fedora45-rootfs.tar.xz" fedora45-lxc
+
+      - name: Build in Fedora 45 container
+        run: |
+          sudo podman run --rm -it \
+            -v "$PWD/anland":/work:z \
+            -v "$PWD/.cache/dnf":/var/cache/dnf:z \
+            -v "$PWD/.cache/anland-build":/home/builder/.cache:z \
+            -w /work \
+            -e TARGET="$TARGET" \
+            fedora45-lxc \
+            bash -lc '
+              set -e
+              dnf -y install git sudo
+              id builder >/dev/null 2>&1 || useradd -m -s /bin/bash builder
+              echo "builder ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/builder
+              chmod 440 /etc/sudoers.d/builder
+              mkdir -p /home/builder/.cache
+              chown -R builder:builder /work /home/builder/.cache
+              if [[ "$TARGET" == "niri-noforce" ]]; then
+                DIR=/work/producers/niri/Fedora45_v5
+              else
+                DIR=/work/producers/hyprland/Fedora45_v5
+              fi
+              su - builder -c "
+                export HOME=/home/builder
+                cd $DIR
+                if [[ \"$TARGET\" == \"hyprland\" ]]; then
+                  ANLAND_STAGE=check bash build.sh
+                fi
+                ANLAND_STAGE=build ANLAND_WITH_DEPS=1 JOBS=4 bash build.sh
+              "
+            '
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.TARGET }}-fedora45
+          path: |
+            anland/producers/niri/Fedora45_v5/artifacts/
+            anland/producers/hyprland/Fedora45_v5/artifacts/
+          if-no-files-found: ignore

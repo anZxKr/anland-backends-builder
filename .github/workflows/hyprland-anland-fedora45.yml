@@ -43,6 +43,41 @@ jobs:
               sed -i "s/44/45/g" Fedora45_v5/build.sh
               sed -i "s|fedora_run rpm -K |fedora_run rpm -K --nosignature |" Fedora45_v5/build.sh
               grep -nE "rpm -K|VERSION_ID" Fedora45_v5/build.sh
+
+              # Fedora 45 ships Lua 5.5 only. The Fedora 44 recipe downgrades
+              # upstream Hyprland/hyprgrass to Lua 5.4; drop those two hunks so
+              # the pinned upstream sources build against Lua 5.5.
+              cp -L Fedora45_v5/sources.json Fedora45_v5/sources.json.new
+              mv Fedora45_v5/sources.json.new Fedora45_v5/sources.json
+          python3 - <<'PY'
+          from pathlib import Path
+          import hashlib, json
+
+          recipe = Path('Fedora45_v5')
+
+          hp = recipe / 'hyprland.patch'
+          lines = hp.read_text().splitlines(keepends=True)
+          assert lines[8].startswith('-pkg_search_module(LUA')
+          assert lines[9].startswith('+pkg_search_module(LUA') and 'lua54' in lines[9]
+          del lines[2:13]
+          hp.write_text(''.join(lines))
+
+          gp = recipe / 'hyprgrass.patch'
+          lines = gp.read_text().splitlines(keepends=True)
+          assert lines[6].strip() == "-dependency('lua')" or lines[6].strip() == "-  dependency('lua')"
+          assert lines[7].strip().startswith("+dependency('lua', version") or lines[7].strip().startswith("+  dependency('lua', version")
+          del lines[0:11]
+          gp.write_text(''.join(lines))
+
+          sp = recipe / 'sources.json'
+          data = json.loads(sp.read_text())
+          for name in ('hyprland', 'hyprgrass'):
+              f = recipe / (name + '.patch')
+              data['patches'][name + '.patch'] = hashlib.sha256(f.read_bytes()).hexdigest()
+          sp.write_text(json.dumps(data, indent=2) + '\\n')
+          print('Lua 5.4 pin removed; patch checksums refreshed')
+          PY
+              grep -nE "lua5[45]|dependency\(.lua." Fedora45_v5/hyprland.patch Fedora45_v5/hyprgrass.patch | head -10 || true
               chown -R builder:builder Fedora45_v5
               su - builder -c "
                 export HOME=/home/builder
