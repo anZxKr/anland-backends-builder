@@ -17,7 +17,7 @@ index ecc858a..1749acf 100644
      const auto buffer = buffers[target.index];
      if (buffer->backendPinCount())
 diff --git a/producers/hyprland/anland_backend/aquamarine/src/backend/anland/AnlandOutput.cpp b/producers/hyprland/anland_backend/aquamarine/src/backend/anland/AnlandOutput.cpp
-index ea8d0de..b80c0fa 100644
+index ea8d0de..61bf488 100644
 --- a/producers/hyprland/anland_backend/aquamarine/src/backend/anland/AnlandOutput.cpp
 +++ b/producers/hyprland/anland_backend/aquamarine/src/backend/anland/AnlandOutput.cpp
 @@ -58,6 +58,13 @@ bool CAnlandOutput::resetForSession() {
@@ -34,7 +34,29 @@ index ea8d0de..b80c0fa 100644
  void CAnlandOutput::updateMode(bool forceNotification) {
      auto owner = m_backend.lock();
      if (!owner || !owner->m_width || !owner->m_height) return;
-@@ -144,8 +151,7 @@ bool CAnlandOutput::commit() {
+@@ -102,18 +109,9 @@ void CAnlandOutput::scheduleFrame(scheduleFrameReason reason) {
+ }
+ 
+ static int exportFence() {
+-    auto display = eglGetCurrentDisplay();
+-    auto create = reinterpret_cast<PFNEGLCREATESYNCKHRPROC>(eglGetProcAddress("eglCreateSyncKHR"));
+-    auto destroy = reinterpret_cast<PFNEGLDESTROYSYNCKHRPROC>(eglGetProcAddress("eglDestroySyncKHR"));
+-    auto duplicate = reinterpret_cast<PFNEGLDUPNATIVEFENCEFDANDROIDPROC>(eglGetProcAddress("eglDupNativeFenceFDANDROID"));
+-    if (display != EGL_NO_DISPLAY && create && destroy && duplicate) {
+-        const auto sync = create(display, EGL_SYNC_NATIVE_FENCE_ANDROID, nullptr);
+-        if (sync != EGL_NO_SYNC_KHR) {
+-            glFlush(); const int fd = duplicate(display, sync); destroy(display, sync);
+-            if (fd >= 0) return fd;
+-        }
+-    }
+-    glFinish(); // Explicit synchronous fallback; -1 is now safe.
++    // The Android consumer must not wait on a Mesa/Zink native fence here.
++    // Finish on the producer side and hand off with fd = -1, like niri noforce.
++    glFinish();
+     return -1;
+ }
+ 
+@@ -144,8 +142,7 @@ bool CAnlandOutput::commit() {
      if (!owner->m_public || owner->m_lost || m_releaseFault || !test()) return false;
      auto buffer = dynamicPointerCast<CAnlandBuffer>(pending.buffer);
      anland_de_target_t current = {};

@@ -112,7 +112,7 @@ jobs:
           path: |
             .cache/dnf
             .cache/anland-build
-          key: fedora45-${{ env.TARGET }}-${{ hashFiles('anland/producers/**', 'anland/common/**', 'anland/libdisplay_producer/**') }}
+          key: fedora45-${{ env.TARGET }}-${{ hashFiles('anland/producers/**', 'anland/common/**', 'anland/libdisplay_producer/**', 'builder/patches/**') }}
           restore-keys: |
             fedora45-${{ env.TARGET }}-
 
@@ -137,6 +137,7 @@ jobs:
             bash -lc '
               set -e
               dnf -y install git sudo
+              git config --system --add safe.directory /work
               id builder >/dev/null 2>&1 || useradd -m -s /bin/bash builder
               echo "builder ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/builder
               chmod 440 /etc/sudoers.d/builder
