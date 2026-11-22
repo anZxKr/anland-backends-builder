@@ -16,27 +16,16 @@ jobs:
 
       - name: Apply no-fence GPU staging patch
         run: |
-          python3 - <<'PY'
+          cat > /tmp/patch.py <<'PY'
           p = 'anland/producers/niri/Fedora44_v5/niri/mod.rs'
           s = open(p).read()
-          old = '''            if (drew || release.is_some()) && fence.is_none() {
-                warn!("anland: GPU staging fence export failed; retiring slot");
-                self.client.drop_session();
-                self.on_session_lost(niri);
-                return RenderResult::Skipped;
-            }
-            fence'''
-          new = '''            if fence.is_none() {
-                /* G52/kbase JM cannot export a SYNC_FD fence. The consumer
-                 * handles fd == -1 by skipping the fence import, so submit
-                 * the frame anyway instead of killing the session. */
-                warn!("anland: GPU staging fence export failed; submitting without fence");
-            }
-            fence'''
+          old = '            if (drew || release.is_some()) && fence.is_none() {\n                warn!("anland: GPU staging fence export failed; retiring slot");\n                self.client.drop_session();\n                self.on_session_lost(niri);\n                return RenderResult::Skipped;\n            }\n            fence'
+          new = '            if fence.is_none() {\n                warn!("anland: GPU staging fence export failed; submitting without fence");\n            }\n            fence'
           assert s.count(old) == 1, 'fence retirement block not found'
           open(p, 'w').write(s.replace(old, new))
           print('no-fence patch applied')
           PY
+          python3 /tmp/patch.py
 
       - name: Install podman
         run: sudo apt-get update && sudo apt-get install -y podman curl
