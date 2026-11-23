@@ -234,12 +234,12 @@ jobs:
               "
               if [[ "$TARGET" == "denial-wm" ]]; then
                 list=/home/builder/.cache/denial-anland-fedora45/packages.list
-                if grep -Eq '^(denial-desktop|xorg-x11-server-Xwayland)-' "$list"; then
-                  echo 'denial-wm produced desktop or Xwayland packages' >&2
+                if grep -Eq "^(denial-desktop|xorg-x11-server-Xwayland)-" "$list"; then
+                  echo "denial-wm produced desktop or Xwayland packages" >&2
                   exit 1
                 fi
-                grep -Eq '^denial-[0-9]' "$list" || {
-                  echo 'denial-wm did not produce the WM RPM' >&2
+                grep -Eq "^denial-[0-9]" "$list" || {
+                  echo "denial-wm did not produce the WM RPM" >&2
                   exit 1
                 }
                 cat "$list"
