@@ -1,0 +1,14 @@
+--- a/compositor/src/bin/deniald/flutter_runtime/renderer/handler/native_client.rs
++++ b/compositor/src/bin/deniald/flutter_runtime/renderer/handler/native_client.rs
+@@ -84,6 +84,11 @@
+         gl: GlApi,
+         display: &Arc<EGLDisplayHandle>,
+     ) -> Self {
++        // Anland/G52: the native client GBM/EGL probe crashes during Flutter
++        // startup with the JM/kbase stack. The compositor does not need this
++        // optimization; ordinary surface-tree presentation remains available.
++        return Self::default();
++
+         let mut pass = None;
+         let mut probe_modifier = None;
+         let setup = (|| -> Result<Arc<NativeWindowPool>, Box<dyn Error>> {
