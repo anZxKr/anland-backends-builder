@@ -17,7 +17,7 @@ index ecc858a..1749acf 100644
      const auto buffer = buffers[target.index];
      if (buffer->backendPinCount())
 diff --git a/producers/hyprland/anland_backend/aquamarine/src/backend/anland/AnlandOutput.cpp b/producers/hyprland/anland_backend/aquamarine/src/backend/anland/AnlandOutput.cpp
-index ea8d0de..61bf488 100644
+index ea8d0de..0701080 100644
 --- a/producers/hyprland/anland_backend/aquamarine/src/backend/anland/AnlandOutput.cpp
 +++ b/producers/hyprland/anland_backend/aquamarine/src/backend/anland/AnlandOutput.cpp
 @@ -58,6 +58,13 @@ bool CAnlandOutput::resetForSession() {
@@ -34,7 +34,16 @@ index ea8d0de..61bf488 100644
  void CAnlandOutput::updateMode(bool forceNotification) {
      auto owner = m_backend.lock();
      if (!owner || !owner->m_width || !owner->m_height) return;
-@@ -102,18 +109,9 @@ void CAnlandOutput::scheduleFrame(scheduleFrameReason reason) {
+@@ -90,6 +97,8 @@ void CAnlandOutput::scheduleFrame(scheduleFrameReason reason) {
+         if (!output->enabled || backend->m_lost || output->m_releaseFault || !output->m_repaint || output->m_commitID ||
+             anland_de_backend_get_writable_target(backend->m_public, &target) != 0 || !output->targetAvailable(target)) return;
+         output->m_renderTarget = target; output->m_rendering = true; output->m_repaint = false; output->needsFrame = true;
++        if (backend->m_backend) backend->m_backend->log(AQ_LOG_DEBUG,
++            "anland: frame event gen=" + std::to_string(target.generation) + " slot=" + std::to_string(target.index));
+         output->events.frame.emit();
+         // Rendering may be skipped for an empty damage region. Do not reserve a slot forever.
+         const bool skipped = output->m_rendering;
+@@ -102,18 +111,9 @@ void CAnlandOutput::scheduleFrame(scheduleFrameReason reason) {
  }
  
  static int exportFence() {
@@ -56,16 +65,68 @@ index ea8d0de..61bf488 100644
      return -1;
  }
  
-@@ -144,8 +142,7 @@ bool CAnlandOutput::commit() {
-     if (!owner->m_public || owner->m_lost || m_releaseFault || !test()) return false;
+@@ -141,11 +141,29 @@ bool CAnlandOutput::commit() {
+         if (enabled && m_repaint) scheduleFrame(AQ_SCHEDULE_NEEDS_FRAME);
+         return true;
+     }
+-    if (!owner->m_public || owner->m_lost || m_releaseFault || !test()) return false;
++    if (!owner->m_public || owner->m_lost || m_releaseFault || !test()) {
++        if (owner->m_backend) owner->m_backend->log(AQ_LOG_ERROR,
++            "anland: commit rejected: public=" + std::to_string(!!owner->m_public) +
++            " lost=" + std::to_string(owner->m_lost) +
++            " fault=" + std::to_string(m_releaseFault) +
++            " test=" + std::to_string(test()));
++        return false;
++    }
      auto buffer = dynamicPointerCast<CAnlandBuffer>(pending.buffer);
      anland_de_target_t current = {};
 -    if (!buffer || !m_rendering || m_commitID || buffer->m_generation != m_renderTarget.generation || buffer->m_slot != m_renderTarget.index ||
 -        anland_de_backend_get_writable_target(owner->m_public, &current) != 0 || current.generation != m_renderTarget.generation || current.index != m_renderTarget.index) {
-+    if (!buffer || m_commitID || !refreshTarget(current) || buffer->m_generation != current.generation || buffer->m_slot != current.index) {
++    const bool fresh = refreshTarget(current);
++    const bool match = buffer && fresh && buffer->m_generation == current.generation && buffer->m_slot == current.index;
++    if (!buffer || m_commitID || !fresh || !match) {
++        const int pin = buffer ? buffer->backendPinCount() : -1;
++        if (owner->m_backend) owner->m_backend->log(AQ_LOG_ERROR,
++            "anland: commit rejected: buffer=" + std::to_string(!!buffer) +
++            " commitID=" + std::to_string(m_commitID) +
++            " fresh=" + std::to_string(fresh) +
++            " gen=" + std::to_string(buffer ? buffer->m_generation : 0) + "/" + std::to_string(current.generation) +
++            " slot=" + std::to_string(buffer ? buffer->m_slot : 0) + "/" + std::to_string(current.index) +
++            " allocGen=" + std::to_string(owner->m_generation) +
++            " pin=" + std::to_string(pin) +
++            " rendering=" + std::to_string(m_rendering));
          m_rendering = false; m_repaint = true; return false;
      }
      int fence = pending.explicitInFence;
+@@ -157,13 +175,26 @@ bool CAnlandOutput::commit() {
+     uint64_t id = 0;
+     const int accepted = anland_de_backend_commit(owner->m_public, &layer, 1, &id);
+     if (ownFence && fence >= 0) close(fence);
+-    if (accepted != 0) { m_rendering = false; m_repaint = true; return false; }
++    if (accepted != 0) {
++        if (owner->m_backend) owner->m_backend->log(AQ_LOG_ERROR,
++            "anland: commit submit rejected rc=" + std::to_string(accepted) +
++            " gen=" + std::to_string(current.generation) +
++            " slot=" + std::to_string(current.index) +
++            " fence=" + std::to_string(fence));
++        m_rendering = false; m_repaint = true; return false;
++    }
+     m_commitID = id; buffer->backendPin(); m_pinned[layer.buffer_id] = buffer;
+     m_rendering = false; needsFrame = false;
+     applyEnabled(pending.enabled);
+     events.commit.emit(); state->consume(snapshot);
+     // A failed handoff still has a commit ID: dispatch its dropped/released outcome.
+-    if (anland_de_backend_present(owner->m_public) != 0) owner->m_lost = true;
++    const int presented = anland_de_backend_present(owner->m_public);
++    if (owner->m_backend) owner->m_backend->log(AQ_LOG_DEBUG,
++        "anland: commit accepted id=" + std::to_string(id) +
++        " gen=" + std::to_string(current.generation) +
++        " slot=" + std::to_string(current.index) +
++        " present=" + std::to_string(presented));
++    if (presented != 0) owner->m_lost = true;
+     return true;
+ }
+ 
 diff --git a/producers/hyprland/anland_backend/aquamarine/src/backend/anland/AnlandOutput.hpp b/producers/hyprland/anland_backend/aquamarine/src/backend/anland/AnlandOutput.hpp
 index c4e02b7..bbc1762 100644
 --- a/producers/hyprland/anland_backend/aquamarine/src/backend/anland/AnlandOutput.hpp
