@@ -17,10 +17,20 @@ index ecc858a..1749acf 100644
      const auto buffer = buffers[target.index];
      if (buffer->backendPinCount())
 diff --git a/producers/hyprland/anland_backend/aquamarine/src/backend/anland/AnlandOutput.cpp b/producers/hyprland/anland_backend/aquamarine/src/backend/anland/AnlandOutput.cpp
-index ea8d0de..0701080 100644
+index ea8d0de..aa44306 100644
 --- a/producers/hyprland/anland_backend/aquamarine/src/backend/anland/AnlandOutput.cpp
 +++ b/producers/hyprland/anland_backend/aquamarine/src/backend/anland/AnlandOutput.cpp
-@@ -58,6 +58,13 @@ bool CAnlandOutput::resetForSession() {
+@@ -1,9 +1,6 @@
+ #include "AnlandOutput.hpp"
+ #include "anland_de_backend.h"
+ #include "anland_present.h"
+-#include <EGL/egl.h>
+-#include <EGL/eglext.h>
+-#include <GLES2/gl2.h>
+ #include <poll.h>
+ #include <unistd.h>
+ #include <cerrno>
+@@ -58,6 +55,13 @@ bool CAnlandOutput::resetForSession() {
      return true;
  }
  
@@ -34,7 +44,7 @@ index ea8d0de..0701080 100644
  void CAnlandOutput::updateMode(bool forceNotification) {
      auto owner = m_backend.lock();
      if (!owner || !owner->m_width || !owner->m_height) return;
-@@ -90,6 +97,8 @@ void CAnlandOutput::scheduleFrame(scheduleFrameReason reason) {
+@@ -90,6 +94,8 @@ void CAnlandOutput::scheduleFrame(scheduleFrameReason reason) {
          if (!output->enabled || backend->m_lost || output->m_releaseFault || !output->m_repaint || output->m_commitID ||
              anland_de_backend_get_writable_target(backend->m_public, &target) != 0 || !output->targetAvailable(target)) return;
          output->m_renderTarget = target; output->m_rendering = true; output->m_repaint = false; output->needsFrame = true;
@@ -43,10 +53,11 @@ index ea8d0de..0701080 100644
          output->events.frame.emit();
          // Rendering may be skipped for an empty damage region. Do not reserve a slot forever.
          const bool skipped = output->m_rendering;
-@@ -102,18 +111,9 @@ void CAnlandOutput::scheduleFrame(scheduleFrameReason reason) {
+@@ -101,22 +107,6 @@ void CAnlandOutput::scheduleFrame(scheduleFrameReason reason) {
+     owner->m_backend->addIdleEvent(m_idle);
  }
  
- static int exportFence() {
+-static int exportFence() {
 -    auto display = eglGetCurrentDisplay();
 -    auto create = reinterpret_cast<PFNEGLCREATESYNCKHRPROC>(eglGetProcAddress("eglCreateSyncKHR"));
 -    auto destroy = reinterpret_cast<PFNEGLDESTROYSYNCKHRPROC>(eglGetProcAddress("eglDestroySyncKHR"));
@@ -59,13 +70,13 @@ index ea8d0de..0701080 100644
 -        }
 -    }
 -    glFinish(); // Explicit synchronous fallback; -1 is now safe.
-+    // The Android consumer must not wait on a Mesa/Zink native fence here.
-+    // Finish on the producer side and hand off with fd = -1, like niri noforce.
-+    glFinish();
-     return -1;
- }
- 
-@@ -141,11 +141,29 @@ bool CAnlandOutput::commit() {
+-    return -1;
+-}
+-
+ bool CAnlandOutput::test() {
+     auto owner = m_backend.lock();
+     const auto& pending = state->state();
+@@ -141,29 +131,59 @@ bool CAnlandOutput::commit() {
          if (enabled && m_repaint) scheduleFrame(AQ_SCHEDULE_NEEDS_FRAME);
          return true;
      }
@@ -97,11 +108,18 @@ index ea8d0de..0701080 100644
 +            " rendering=" + std::to_string(m_rendering));
          m_rendering = false; m_repaint = true; return false;
      }
-     int fence = pending.explicitInFence;
-@@ -157,13 +175,26 @@ bool CAnlandOutput::commit() {
+-    int fence = pending.explicitInFence;
+-    const bool ownFence = fence < 0;
+-    if (ownFence) fence = exportFence();
++    // Hyprland sets a real EGL fd here, but the Android consumer cannot use it
++    // on this stack. Ignore it and hand off with fd = -1, like niri noforce.
++    const int fence = -1;
+     anland_layer_state_t layer = {};
+     layer.layer_id = m_layer; layer.buffer_id = uint64_t(buffer->m_slot) + 1;
+     layer.destination = {0, 0, current.width, current.height}; layer.visible = true; layer.opacity = 1; layer.acquire_fence_fd = fence;
      uint64_t id = 0;
      const int accepted = anland_de_backend_commit(owner->m_public, &layer, 1, &id);
-     if (ownFence && fence >= 0) close(fence);
+-    if (ownFence && fence >= 0) close(fence);
 -    if (accepted != 0) { m_rendering = false; m_repaint = true; return false; }
 +    if (accepted != 0) {
 +        if (owner->m_backend) owner->m_backend->log(AQ_LOG_ERROR,
