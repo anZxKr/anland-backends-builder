@@ -4,13 +4,14 @@ on:
   workflow_dispatch:
     inputs:
       target:
-        description: 'Desktop to build'
+        description: 'WM/compositor to build'
         required: true
         default: 'niri-noforce'
         type: choice
         options:
           - niri-noforce
           - hyprland
+          - denial-wm
 
 env:
   TARGET: ${{ github.event.inputs.target || 'niri-noforce' }}
@@ -92,6 +93,67 @@ jobs:
           sed -i "s|fedora_run rpm -K |fedora_run rpm -K --nosignature |" Fedora45_v5/build.sh
           grep -nE "rpm -K|VERSION_ID|lua5[45]" Fedora45_v5/build.sh Fedora45_v5/hyprland.patch Fedora45_v5/hyprgrass.patch | head -10 || true
 
+      - name: Prepare denial-wm recipe
+        if: env.TARGET == 'denial-wm'
+        run: |
+          set -euo pipefail
+          cd anland/producers/denial
+          cp -a Fedora44_v5 Fedora45_v5
+
+          sed -i "s/44/45/g" Fedora45_v5/build.sh
+          sed -i 's|fedora_run rpm -K "$file"|fedora_run rpm -K --nosignature "$file"|' Fedora45_v5/build.sh
+
+          python3 - <<'PY'
+          from pathlib import Path
+
+          recipe = Path('Fedora45_v5')
+
+          bp = recipe / 'build.sh'
+          s = bp.read_text()
+          old_req = 'requires="denial-anland-engine = ${ENGINE_VERSION//-/.}, bash, coreutils, util-linux, procps-ng, binutils, dbus, pulseaudio-libs, xkeyboard-config, xorg-x11-server-Xwayland"'
+          new_req = old_req.replace(', xorg-x11-server-Xwayland', '')
+          assert s.count(old_req) == 1, 'WM RPM Xwayland requirement not found'
+          s = s.replace(old_req, new_req)
+          old_xwayland = '    fedora_xwayland\n    fedora_finish\n'
+          new_xwayland = '    [[ $ANLAND_WITH_DE == 0 ]] || fedora_xwayland\n    fedora_finish\n'
+          assert s.count(old_xwayland) == 1, 'unconditional Xwayland build not found'
+          s = s.replace(old_xwayland, new_xwayland)
+          bp.write_text(s)
+
+          sp = recipe / 'startup.sh'
+          s = sp.read_text()
+          assert s.count('\nfull=1\n') == 1, 'full desktop default not found'
+          s = s.replace('\nfull=1\n', '\nfull=0\n')
+          s = s.replace("'Run denial to start the full desktop (requires denial-desktop).'",
+                        "'Run the Denial WM only; full desktop requires denial-desktop.'")
+          marker = 'if [[ $full == 1 ]]; then\n'
+          while marker in s:
+              start = s.index(marker)
+              end = s.find('\nfi\n', start)
+              assert end > 0, 'unterminated full-desktop branch in launcher'
+              s = s[:start] + s[end + len('\nfi\n'):]
+          sp.write_text(s)
+
+          cp = Path('Arch_v5/build.sh')
+          s = cp.read_text()
+          replacements = (
+              ('arch|debian13|ubuntu2604|fedora43|fedora44)',
+               'arch|debian13|ubuntu2604|fedora43|fedora44|fedora45)'),
+              ('$ANLAND_DENIAL_DISTRO == fedora4[34]',
+               '$ANLAND_DENIAL_DISTRO == fedora4[345]'),
+              ('    fedora43|fedora44) prepare_fedora_rust ;',
+               '    fedora43|fedora44|fedora45) prepare_fedora_rust ;'),
+          )
+          for old, new in replacements:
+              assert old in s, 'shared Denial build extension not found: ' + old
+              s = s.replace(old, new)
+          cp.write_text(s)
+          print('Fedora 45 Denial WM-only recipe prepared')
+          PY
+
+          grep -nE "VERSION_ID|ANLAND_DENIAL_DISTRO|distribution|rpm -K|ANLAND_WITH_DE == 0|full=" Fedora45_v5/build.sh Fedora45_v5/startup.sh | head -20
+          grep -nE "fedora4\[345\]|fedora43\|fedora44\|fedora45" Arch_v5/build.sh
+
       - name: Cache Fedora 45 rootfs
         id: cache-rootfs
         uses: actions/cache@v4
@@ -148,6 +210,8 @@ jobs:
               chmod 755 /usr/local/bin/dnf
               if [[ "$TARGET" == "niri-noforce" ]]; then
                 DIR=/work/producers/niri/Fedora45_v5
+              elif [[ "$TARGET" == "denial-wm" ]]; then
+                DIR=/work/producers/denial/Fedora45_v5
               else
                 DIR=/work/producers/hyprland/Fedora45_v5
               fi
@@ -159,9 +223,27 @@ jobs:
                 cd $DIR
                 if [[ \"$TARGET\" == \"hyprland\" ]]; then
                   ANLAND_STAGE=check bash build.sh
+                elif [[ \"$TARGET\" == \"denial-wm\" ]]; then
+                  ANLAND_STAGE=check ANLAND_WITH_DE=0 ANLAND_WITH_DEPS=1 bash build.sh
                 fi
-                ANLAND_STAGE=build ANLAND_WITH_DEPS=1 JOBS=4 bash build.sh
+                if [[ \"$TARGET\" == \"denial-wm\" ]]; then
+                  ANLAND_STAGE=build ANLAND_WITH_DE=0 ANLAND_WITH_DEPS=1 ANLAND_INSTALL=0 JOBS=4 bash build.sh
+                else
+                  ANLAND_STAGE=build ANLAND_WITH_DEPS=1 JOBS=4 bash build.sh
+                fi
               "
+              if [[ "$TARGET" == "denial-wm" ]]; then
+                list=/home/builder/.cache/denial-anland-fedora45/packages.list
+                if grep -Eq '^(denial-desktop|xorg-x11-server-Xwayland)-' "$list"; then
+                  echo 'denial-wm produced desktop or Xwayland packages' >&2
+                  exit 1
+                fi
+                grep -Eq '^denial-[0-9]' "$list" || {
+                  echo 'denial-wm did not produce the WM RPM' >&2
+                  exit 1
+                }
+                cat "$list"
+              fi
             '
 
       - name: Upload artifacts
@@ -172,5 +254,6 @@ jobs:
           path: |
             anland/producers/niri/Fedora45_v5/artifacts/
             anland/producers/hyprland/Fedora45_v5/artifacts/
+            anland/producers/denial/Fedora45_v5/artifacts/
           if-no-files-found: ignore
           retention-days: 7
