@@ -1,0 +1,23 @@
+--- a/src/core/renderdevice.cpp
++++ b/src/core/renderdevice.cpp
+@@ -21,6 +21,7 @@
+ #include "vulkan/vulkan_logging.h"
+ 
+ #include <expected>
++#include <sys/stat.h>
+ #include <vulkan/vulkan_raii.hpp>
+ #if __has_include(<sys/sysmacros.h>)
+ #include <sys/sysmacros.h>
+@@ -359,7 +360,11 @@
+ {
+     auto drmDevice = DrmDevice::openWithAuthentication(path, authenticatedFd);
+     if (!drmDevice) {
+-        return nullptr;
++        struct stat st;
++        if (stat(qPrintable(path), &st) != 0) {
++            return nullptr;
++        }
++        return createSoftwareDevice(st.st_rdev);
+     }
+     auto eglDisplay = EglDisplay::create(eglGetPlatformDisplayEXT(EGL_PLATFORM_GBM_KHR, drmDevice->gbmDevice(), nullptr), drmDevice.get());
+     if (!eglDisplay) {

@@ -42,12 +42,15 @@ jobs:
           path: |
             .cache/dnf
             .cache/anland-build
-          key: fedora44-kwin-${{ hashFiles('anland/producers/kde/**', 'anland/common/**', 'anland/libdisplay_producer/**') }}
+          key: fedora44-kwin-${{ hashFiles('anland/producers/kde/**', 'anland/common/**', 'anland/libdisplay_producer/**', 'builder/patches/kwin-anland-gbm-device-fallback.patch') }}
           restore-keys: |
             fedora44-kwin-
 
       - name: Prepare cache directories
         run: mkdir -p .cache/dnf .cache/anland-build
+
+      - name: Add GBM device fallback to KWin patch
+        run: cat builder/patches/kwin-anland-gbm-device-fallback.patch >> anland/producers/kde/Fedora44_v5/kwin.patch
 
       - name: Install podman
         run: sudo apt-get update && sudo apt-get install -y podman curl
