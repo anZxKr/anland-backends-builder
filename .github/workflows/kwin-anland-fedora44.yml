@@ -74,7 +74,7 @@ jobs:
               dnf -y install git sudo ccache
               export CCACHE_DIR=/home/builder/.cache/ccache
               ccache -z || true
-              trap 'ccache -s || true' EXIT
+              trap "ccache -s || true" EXIT
               mkdir -p /usr/local/lib/ccache
               for compiler in cc c gcc g++; do ln -sf /usr/bin/ccache "/usr/local/lib/ccache/$compiler"; done
               git config --system --add safe.directory /work
