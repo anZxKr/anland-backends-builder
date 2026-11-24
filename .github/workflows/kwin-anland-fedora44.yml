@@ -1,0 +1,116 @@
+name: 'Build Anland KWin - Fedora 44 aarch64'
+
+on:
+  workflow_dispatch:
+
+env:
+  ROOTFS_URL: 'https://images.linuxcontainers.org/images/fedora/44/arm64/default/20261117_21%3A56/rootfs.tar.xz'
+  ROOTFS_SHA: 'b4e8aa76d2b3788f65e05130717d7a064c7398984c062a1bcb511cec5ddf08e3'
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: NEURAX-FX/anland
+          ref: legacy
+          path: anland
+
+      - uses: actions/checkout@v4
+        with:
+          path: builder
+
+      - name: Cache Fedora 44 rootfs
+        id: cache-rootfs
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/fedora44-rootfs.tar.xz
+          key: fedora44-rootfs-20261117-b4e8aa76d2b3
+
+      - name: Download rootfs when not cached
+        if: steps.cache-rootfs.outputs.cache-hit != 'true'
+        run: curl -fsSL "$ROOTFS_URL" -o "$RUNNER_TEMP/fedora44-rootfs.tar.xz"
+
+      - name: Verify rootfs checksum
+        run: echo "$ROOTFS_SHA  $RUNNER_TEMP/fedora44-rootfs.tar.xz" | sha256sum -c -
+
+      - name: Cache DNF and RPM build state
+        uses: actions/cache@v4
+        with:
+          path: |
+            .cache/dnf
+            .cache/anland-build
+          key: fedora44-kwin-${{ hashFiles('anland/producers/kde/**', 'anland/common/**', 'anland/libdisplay_producer/**') }}
+          restore-keys: |
+            fedora44-kwin-
+
+      - name: Prepare cache directories
+        run: mkdir -p .cache/dnf .cache/anland-build
+
+      - name: Install podman
+        run: sudo apt-get update && sudo apt-get install -y podman curl
+
+      - name: Import rootfs into podman
+        run: sudo podman import "$RUNNER_TEMP/fedora44-rootfs.tar.xz" fedora44-lxc
+
+      - name: Build patched KWin in Fedora 44 container
+        run: |
+          sudo podman run --rm -it \
+            -v "$PWD/anland":/work:z \
+            -v "$PWD/.cache/dnf":/var/cache/dnf:z \
+            -v "$PWD/.cache/anland-build":/home/builder/.cache:z \
+            -w /work \
+            fedora44-lxc \
+            bash -lc '
+              set -e
+              grep -q "VERSION_ID=44" /etc/os-release
+              dnf -y install git sudo
+              git config --system --add safe.directory /work
+              id builder >/dev/null 2>&1 || useradd -m -s /bin/bash builder
+              echo "builder ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/builder
+              chmod 440 /etc/sudoers.d/builder
+              mkdir -p /home/builder/.local/state /home/builder/.config /home/builder/.cache/state
+              chown builder:builder /home/builder
+              chown -R builder:builder /home/builder/.local /home/builder/.config /home/builder/.cache
+              printf "%s\n" "#!/bin/bash" "args=()" "for a in \"\$@\"; do" "  [[ \$a == --source ]] && a=--srpm" "  args+=(\"\$a\")" "done" "exec /usr/bin/dnf \"\${args[@]}\"" > /usr/local/bin/dnf
+              chmod 755 /usr/local/bin/dnf
+              DIR=/work/producers/kde/Fedora44_v5
+              test -d "$DIR"
+              test ! -e /work/producers/kde/Fedora45_v5
+              # Upstream recipe verifies locally built RPM signatures. CI builds
+              # produce unsigned RPMs, so check digests only.
+              sed -i "s|rpm -K |rpm -K --nosignature |g" "$DIR/build.sh"
+              grep -n "rpm -K" "$DIR/build.sh"
+              chown -R builder:builder "$DIR"
+              su - builder -c "
+                export HOME=/home/builder
+                export XDG_CACHE_HOME=/home/builder/.cache
+                export XDG_STATE_HOME=/home/builder/.cache/state
+                cd $DIR
+                ANLAND_INSTALL=0 ANLAND_LOCK_PACKAGES=0 BUILD_XWAYLAND=0 JOBS=4 bash build.sh
+              "
+              shopt -s nullglob
+              rpms=(/home/builder/.cache/anland-fedora44-rpmbuild/kwin/*.rpm)
+              ((${#rpms[@]} > 0))
+              printf "%s\n" "${rpms[@]}" | grep -q "/kwin-"
+              ! printf "%s\n" "${rpms[@]}" | grep -q "xwayland"
+            '
+
+      - name: Fix cache ownership
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p .cache/anland-build .cache/dnf
+          sudo chown -R "$(id -u):$(id -g)" .cache/anland-build .cache/dnf
+          sudo chmod -R u+rwX,go+rX .cache/anland-build .cache/dnf
+
+      - name: Upload KWin RPMs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: anland-kwin-fedora44
+          path: .cache/anland-build/anland-fedora44-rpmbuild/kwin/*.rpm
+          if-no-files-found: error
+          retention-days: 7
