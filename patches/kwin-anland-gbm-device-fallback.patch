@@ -8,45 +8,20 @@
  #include <vulkan/vulkan_raii.hpp>
  #if __has_include(<sys/sysmacros.h>)
  #include <sys/sysmacros.h>
-@@ -355,11 +356,56 @@
+@@ -353,14 +354,33 @@ bool RenderDevice::isInReset() const
+ {
      return m_inReset;
  }
  
-+static std::unique_ptr<RenderDevice> createEglRenderDevice(const QString &path, dev_t deviceId)
-+{
-+    EGLint numDevices = 0;
-+    if (eglQueryDevicesEXT(0, nullptr, &numDevices) != EGL_TRUE) {
-+        return nullptr;
-+    }
-+    QList<EGLDeviceEXT> devices;
-+    devices.resize(numDevices);
-+    if (eglQueryDevicesEXT(numDevices, devices.data(), &numDevices) != EGL_TRUE) {
-+        return nullptr;
-+    }
-+    devices.resize(numDevices);
-+    EGLDeviceEXT chosen = nullptr;
-+#ifdef EGL_DRM_RENDER_NODE_FILE_EXT
-+    for (EGLDeviceEXT device : devices) {
-+        const char *node = eglQueryDeviceStringEXT(device, EGL_DRM_RENDER_NODE_FILE_EXT);
-+        if (node && path == QLatin1String(node)) {
-+            chosen = device;
-+            break;
-+        }
-+    }
++#ifndef EGL_PLATFORM_SURFACELESS_MESA
++#define EGL_PLATFORM_SURFACELESS_MESA 0x31DD
 +#endif
-+    if (!chosen) {
-+        for (EGLDeviceEXT device : devices) {
-+            const auto extensions = QByteArrayView(eglQueryDeviceStringEXT(device, EGL_EXTENSIONS));
-+            if (!extensions.contains("EGL_MESA_device_software")) {
-+                chosen = device;
-+                break;
-+            }
-+        }
-+    }
-+    if (!chosen) {
-+        return nullptr;
-+    }
-+    auto eglDisplay = EglDisplay::create(eglGetPlatformDisplayEXT(EGL_PLATFORM_DEVICE_EXT, chosen, nullptr), nullptr);
++
++static std::unique_ptr<RenderDevice> createSurfacelessRenderDevice(dev_t deviceId)
++{
++    auto eglDisplay = EglDisplay::create(
++        eglGetPlatformDisplayEXT(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, nullptr),
++        nullptr);
 +    if (!eglDisplay) {
 +        return nullptr;
 +    }
@@ -62,7 +37,7 @@
 +        if (stat(qPrintable(path), &st) != 0) {
 +            return nullptr;
 +        }
-+        return createEglRenderDevice(path, st.st_rdev);
++        return createSurfacelessRenderDevice(st.st_rdev);
      }
      auto eglDisplay = EglDisplay::create(eglGetPlatformDisplayEXT(EGL_PLATFORM_GBM_KHR, drmDevice->gbmDevice(), nullptr), drmDevice.get());
      if (!eglDisplay) {

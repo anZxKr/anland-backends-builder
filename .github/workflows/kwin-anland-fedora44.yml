@@ -42,12 +42,13 @@ jobs:
           path: |
             .cache/dnf
             .cache/anland-build
+            .cache/ccache
           key: fedora44-kwin-${{ hashFiles('anland/producers/kde/**', 'anland/common/**', 'anland/libdisplay_producer/**', 'builder/patches/kwin-anland-gbm-device-fallback.patch') }}
           restore-keys: |
             fedora44-kwin-
 
       - name: Prepare cache directories
-        run: mkdir -p .cache/dnf .cache/anland-build
+        run: mkdir -p .cache/dnf .cache/anland-build .cache/ccache
 
       - name: Add GBM device fallback to KWin patch
         run: cat builder/patches/kwin-anland-gbm-device-fallback.patch >> anland/producers/kde/Fedora44_v5/kwin.patch
@@ -64,12 +65,18 @@ jobs:
             -v "$PWD/anland":/work:z \
             -v "$PWD/.cache/dnf":/var/cache/dnf:z \
             -v "$PWD/.cache/anland-build":/home/builder/.cache:z \
+            -v "$PWD/.cache/ccache":/home/builder/.cache/ccache:z \
             -w /work \
             fedora44-lxc \
             bash -lc '
               set -e
               grep -q "VERSION_ID=44" /etc/os-release
-              dnf -y install git sudo
+              dnf -y install git sudo ccache
+              export CCACHE_DIR=/home/builder/.cache/ccache
+              ccache -z || true
+              trap 'ccache -s || true' EXIT
+              mkdir -p /usr/local/lib/ccache
+              for compiler in cc c gcc g++; do ln -sf /usr/bin/ccache "/usr/local/lib/ccache/$compiler"; done
               git config --system --add safe.directory /work
               id builder >/dev/null 2>&1 || useradd -m -s /bin/bash builder
               echo "builder ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/builder
@@ -91,6 +98,11 @@ jobs:
                 export HOME=/home/builder
                 export XDG_CACHE_HOME=/home/builder/.cache
                 export XDG_STATE_HOME=/home/builder/.cache/state
+                export CCACHE_DIR=/home/builder/.cache/ccache
+                export CCACHE_MAXSIZE=2G
+                export PATH=/usr/local/lib/ccache:$PATH
+                command -v c++
+                ccache -z || true
                 cd $DIR
                 ANLAND_INSTALL=0 ANLAND_LOCK_PACKAGES=0 BUILD_XWAYLAND=0 JOBS=4 bash build.sh
               "
@@ -105,9 +117,9 @@ jobs:
         if: always()
         run: |
           set -euo pipefail
-          mkdir -p .cache/anland-build .cache/dnf
-          sudo chown -R "$(id -u):$(id -g)" .cache/anland-build .cache/dnf
-          sudo chmod -R u+rwX,go+rX .cache/anland-build .cache/dnf
+          mkdir -p .cache/anland-build .cache/ccache .cache/dnf
+          sudo chown -R "$(id -u):$(id -g)" .cache/anland-build .cache/ccache .cache/dnf
+          sudo chmod -R u+rwX,go+rX .cache/anland-build .cache/ccache .cache/dnf
 
       - name: Upload KWin RPMs
         if: always()
