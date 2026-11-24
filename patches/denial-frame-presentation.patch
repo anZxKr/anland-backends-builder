@@ -1,0 +1,12 @@
+diff --git a/producers/denial/anland_backend/session.c b/producers/denial/anland_backend/session.c
+index 7e5faf8..ea1e6fb 100644
+--- a/producers/denial/anland_backend/session.c
++++ b/producers/denial/anland_backend/session.c
+@@ -305,6 +305,7 @@ int ad_poll_input(ad_session *s, ad_input *out)
+         case ANLAND_DEVICE_IN_ACTION:
+             out->code = (int32_t)raw.input_action.action; out->action = raw.input_action.value; break;
+         case ANLAND_DEVICE_IN_TOUCH_FRAME: break;
++        case ANLAND_DEVICE_IN_FRAME_PRESENTATION: break;
+         default: ad_drop(s); return -EPROTO;
+         }
+         if ((raw.type == ANLAND_DEVICE_IN_CLIPBOARD || raw.type == ANLAND_DEVICE_IN_TEXT_INPUT) &&
