@@ -103,6 +103,8 @@ jobs:
           sed -i "s/44/45/g" Fedora45_v5/build.sh
           sed -i 's|fedora_run rpm -K "$file"|fedora_run rpm -K --nosignature "$file"|' Fedora45_v5/build.sh
 
+          git apply ../../../builder/patches/denial-frame-presentation.patch
+
           python3 - <<'PY'
           from pathlib import Path
 
@@ -122,22 +124,13 @@ jobs:
 
           # Disable Denial's optional native client GBM/EGL probe. On G52/JM it
           # segfaults during Flutter startup before the engine is handed off.
-          # Consume FRAME_PRESENTATION events instead of killing the input
-          # session with -EPROTO on every Android presentation timestamp.
           dp = recipe / 'denial.patch'
           base = dp.read_text()
-          extras = (
-              'denial-wm-native-client-probe.patch',
-              'denial-frame-presentation.patch',
-          )
-          for name in extras:
-              extra = Path('../../../builder/patches') / name
-              text = extra.read_text()
-              assert text.strip() and text not in base, f'duplicate or empty patch: {name}'
-              base = base.rstrip('\n') + '\n\n' + text
+          extra = Path('../../../builder/patches/denial-wm-native-client-probe.patch').read_text()
+          assert 'Anland/G52: the native client GBM/EGL probe crashes' not in base
           if dp.is_symlink():
               dp.unlink()
-          dp.write_text(base)
+          dp.write_text(base.rstrip('\n') + '\n\n' + extra)
 
           sp = recipe / 'startup.sh'
           s = sp.read_text()
