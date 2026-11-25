@@ -1,0 +1,92 @@
+--- a/src/core/renderdevice.cpp
++++ b/src/core/renderdevice.cpp
+@@ -140,6 +140,21 @@
+     return m_display.get();
+ }
+ 
++static std::shared_ptr<EglContext> createEglContextWithConfigFallback(EglDisplay *display, EGLConfig config, const std::shared_ptr<EglContext> &share)
++{
++    auto ret = EglContext::create(display, config, share);
++    if (ret || config != EGL_NO_CONFIG_KHR || !display) {
++        return ret;
++    }
++
++    config = display->chooseSurfacelessConfig();
++    if (config == EGL_NO_CONFIG_KHR) {
++        return nullptr;
++    }
++    qCWarning(KWIN_CORE, "Anland EGL no-config context failed; retrying with config %p", static_cast<void *>(config));
++    return EglContext::create(display, config, share);
++}
++
+ std::shared_ptr<EglContext> RenderDevice::eglContext()
+ {
+     auto ret = m_eglContext.lock();
+@@ -148,7 +163,7 @@
+         if (!share) {
+             return nullptr;
+         }
+-        ret = EglContext::create(m_display.get(), EGL_NO_CONFIG_KHR, share);
++        ret = createEglContextWithConfigFallback(m_display.get(), share->config(), share);
+         m_eglContext = ret;
+     }
+     return ret;
+@@ -158,7 +173,7 @@
+ {
+     auto ret = m_shareContext.lock();
+     if (!ret || ret->isFailed()) {
+-        ret = EglContext::create(m_display.get(), EGL_NO_CONFIG_KHR, nullptr);
++        ret = createEglContextWithConfigFallback(m_display.get(), EGL_NO_CONFIG_KHR, nullptr);
+         m_shareContext = ret;
+     }
+     return ret;
+--- a/src/opengl/egldisplay.cpp
++++ b/src/opengl/egldisplay.cpp
+@@ -179,6 +179,24 @@
+     return m_handle;
+ }
+ 
++EGLConfig EglDisplay::chooseSurfacelessConfig() const
++{
++    const EGLint attributes[] = {
++        EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
++        EGL_NONE,
++    };
++    EGLConfig config = EGL_NO_CONFIG_KHR;
++    EGLint count = 0;
++    if (eglChooseConfig(m_handle, attributes, &config, 1, &count) != EGL_TRUE || count < 1) {
++        qCWarning(KWIN_OPENGL).nospace() << "Anland EGL chooseConfig failed error=" << getEglErrorString()
++                                         << " count=" << count;
++        return EGL_NO_CONFIG_KHR;
++    }
++    qCDebug(KWIN_OPENGL).nospace() << "Anland EGL chose config=" << static_cast<void *>(config)
++                                   << " count=" << count;
++    return config;
++}
++
+ bool EglDisplay::hasExtension(const QByteArray &name) const
+ {
+     return m_extensions.contains(name);
+--- a/src/opengl/egldisplay.h
++++ b/src/opengl/egldisplay.h
+@@ -38,6 +38,7 @@
+ 
+     QList<QByteArray> extensions() const;
+     ::EGLDisplay handle() const;
++    EGLConfig chooseSurfacelessConfig() const;
+     bool hasExtension(const QByteArray &name) const;
+ 
+     QString renderNode() const;
+--- a/src/plugins/qpa/integration.cpp
++++ b/src/plugins/qpa/integration.cpp
+@@ -203,7 +203,9 @@
+ void Integration::updateEglContext() const
+ {
+     if (RenderDevice *device = Compositor::self()->primaryDevice()) {
+-        m_eglContext = EglContext::create(device->eglDisplay(), EGL_NO_CONFIG_KHR, device->eglShareContext());
++        const auto share = device->eglShareContext();
++        const EGLConfig config = share ? share->config() : EGL_NO_CONFIG_KHR;
++        m_eglContext = EglContext::create(device->eglDisplay(), config, share);
+     }
+ }
+ 
