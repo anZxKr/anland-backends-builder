@@ -43,15 +43,15 @@ jobs:
             .cache/dnf
             .cache/anland-build
             .cache/ccache
-          key: fedora44-kwin-${{ hashFiles('anland/producers/kde/**', 'anland/common/**', 'anland/libdisplay_producer/**', 'builder/patches/kwin-anland-gbm-device-fallback.patch') }}
+          key: fedora44-kwin-${{ hashFiles('anland/producers/kde/**', 'anland/common/**', 'anland/libdisplay_producer/**', 'builder/patches/kwin-anland-surfaceless-only.patch') }}
           restore-keys: |
             fedora44-kwin-
 
       - name: Prepare cache directories
         run: mkdir -p .cache/dnf .cache/anland-build .cache/ccache
 
-      - name: Add GBM device fallback to KWin patch
-        run: cat builder/patches/kwin-anland-gbm-device-fallback.patch >> anland/producers/kde/Fedora44_v5/kwin.patch
+      - name: Add surfaceless-only render device to KWin patch
+        run: cat builder/patches/kwin-anland-surfaceless-only.patch >> anland/producers/kde/Fedora44_v5/kwin.patch
 
       - name: Install podman
         run: sudo apt-get update && sudo apt-get install -y podman curl
