@@ -1,8 +1,20 @@
-diff --git a/src/opengl/eglcontext.cpp b/src/opengl/eglcontext.cpp
-index b48068c..7ca7c8d 100644
 --- a/src/opengl/eglcontext.cpp
 +++ b/src/opengl/eglcontext.cpp
-@@ -243,6 +243,10 @@ bool EglContext::isValid() const
+@@ -25,6 +25,13 @@
+ #include <QOpenGLContext>
+ #include <drm_fourcc.h>
+ 
++#ifndef EGL_CONTEXT_MAJOR_VERSION_KHR
++#define EGL_CONTEXT_MAJOR_VERSION_KHR 0x3098
++#endif
++#ifndef EGL_CONTEXT_MINOR_VERSION_KHR
++#define EGL_CONTEXT_MINOR_VERSION_KHR 0x30FB
++#endif
++
+ namespace KWin
+ {
+ 
+@@ -243,6 +250,10 @@
      gles->setVersion(2);
      candidates.push_back(std::move(gles));
  
@@ -13,12 +25,43 @@ index b48068c..7ca7c8d 100644
      for (const auto &candidate : candidates) {
          const auto attribs = candidate->build();
          ::EGLContext ctx = eglCreateContext(display->handle(), config, sharedContext, attribs.data());
-@@ -250,6 +254,8 @@ bool EglContext::isValid() const
+@@ -250,7 +261,39 @@
              qCDebug(KWIN_OPENGL) << "Created EGL context with attributes:" << candidate.get();
              return ctx;
          }
 +        qCWarning(KWIN_OPENGL).nospace() << "Anland EGL context candidate failed error="
 +                                          << getEglErrorString() << " attributes=" << candidate.get();
++    }
++    if (config != EGL_NO_CONFIG_KHR) {
++        qCWarning(KWIN_OPENGL).nospace() << "Anland EGL GLES candidates failed on config="
++                                         << static_cast<void *>(config)
++                                         << "; trying OpenGL API";
++        if (eglBindAPI(EGL_OPENGL_API) == EGL_TRUE) {
++            const EGLint attributes[] = {
++                EGL_CONTEXT_MAJOR_VERSION_KHR, 2,
++                EGL_CONTEXT_MINOR_VERSION_KHR, 0,
++                EGL_NONE,
++            };
++            ::EGLContext ctx = eglCreateContext(display->handle(), config, sharedContext, attributes);
++            if (!ctx && sharedContext != EGL_NO_CONTEXT) {
++                qCWarning(KWIN_OPENGL) << "Anland EGL OpenGL context retrying without share context";
++                ctx = eglCreateContext(display->handle(), config, EGL_NO_CONTEXT, attributes);
++            }
++            if (ctx != EGL_NO_CONTEXT) {
++                qCWarning(KWIN_OPENGL).nospace() << "Anland EGL OpenGL context created with config="
++                                                 << static_cast<void *>(config)
++                                                 << " context=" << static_cast<void *>(ctx);
++                return ctx;
++            }
++            qCWarning(KWIN_OPENGL).nospace() << "Anland EGL OpenGL context failed error="
++                                             << getEglErrorString();
++            eglBindAPI(EGL_OPENGL_ES_API);
++        } else {
++            qCWarning(KWIN_OPENGL).nospace() << "Anland EGL could not bind OpenGL API error="
++                                             << getEglErrorString();
++        }
      }
++
      qCCritical(KWIN_OPENGL) << "Create Context failed" << getEglErrorString();
      return EGL_NO_CONTEXT;
+ }

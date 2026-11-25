@@ -40,6 +40,32 @@
          m_shareContext = ret;
      }
      return ret;
+@@ -196,15 +211,11 @@
+         return nullptr;
+     }
+     // with faux devices like vkms and vgem, we can only do software rendering
+-    const bool needsSoftwareDevice = drm && drm->busType() == DRM_BUS_FAUX;
+-    qCDebug(KWIN_VULKAN, "Anland Vulkan select: drm=%p needsSoftware=%d path=%s",
+-            static_cast<const void *>(drm), needsSoftwareDevice, qPrintable(path));
++    const bool needsSoftwareDevice = !drm || drm->busType() == DRM_BUS_FAUX;
+     for (const vk::raii::PhysicalDevice &physicalDevice : physicalDevices) {
+         const auto basicProperties = physicalDevice.getProperties2();
+         const bool isSoftwareDevice = basicProperties.properties.deviceType == vk::PhysicalDeviceType::eCpu;
+         const char *deviceName = basicProperties.properties.deviceName.data();
+-        qCDebug(KWIN_VULKAN, "Anland Vulkan candidate: %s cpu=%d type=%d", deviceName, isSoftwareDevice,
+-                static_cast<int>(basicProperties.properties.deviceType));
+         if (isSoftwareDevice != needsSoftwareDevice) {
+             continue;
+         }
+@@ -239,7 +250,7 @@
+             continue;
+         }
+ 
+-        if (!isSoftwareDevice && drm) {
++        if (!isSoftwareDevice) {
+             const auto propertiesChain = physicalDevice.getProperties2<vk::PhysicalDeviceProperties2, vk::PhysicalDeviceDrmPropertiesEXT>();
+             const auto &drmProps = propertiesChain.get<vk::PhysicalDeviceDrmPropertiesEXT>();
+             if (!drmProps.hasRender) {
 --- a/src/opengl/egldisplay.cpp
 +++ b/src/opengl/egldisplay.cpp
 @@ -17,6 +17,7 @@
@@ -50,7 +76,17 @@
  #include <drm_fourcc.h>
  
  #ifndef EGL_DRM_RENDER_NODE_FILE_EXT
-@@ -179,6 +180,71 @@
+@@ -29,6 +30,9 @@
+ #define EGL_DEVICE_TYPE_DISCRETE_GPU_EXT 0x3593
+ #define EGL_DEVICE_TYPE_CPU_EXT 0x3594
+ #endif
++#ifndef EGL_OPENGL_ES3_BIT
++#define EGL_OPENGL_ES3_BIT 0x0040
++#endif
+ 
+ namespace KWin
+ {
+@@ -179,6 +183,107 @@
      return m_handle;
  }
  
@@ -70,32 +106,54 @@
 +    }
 +    configs.resize(count);
 +
++    int es3Count = 0;
 +    int es2Count = 0;
++    int glCount = 0;
 +    int pbufferCount = 0;
-+    int es2PbufferCount = 0;
++    EGLConfig es3Config = EGL_NO_CONFIG_KHR;
 +    EGLConfig es2Config = EGL_NO_CONFIG_KHR;
++    EGLConfig glConfig = EGL_NO_CONFIG_KHR;
++    EGLConfig es3PbufferConfig = EGL_NO_CONFIG_KHR;
 +    EGLConfig es2PbufferConfig = EGL_NO_CONFIG_KHR;
++    EGLConfig glPbufferConfig = EGL_NO_CONFIG_KHR;
 +    for (int i = 0; i < configs.size(); ++i) {
 +        const EGLConfig config = configs[i];
 +        EGLint surface = 0;
 +        EGLint renderable = 0;
 +        eglGetConfigAttrib(m_handle, config, EGL_SURFACE_TYPE, &surface);
 +        eglGetConfigAttrib(m_handle, config, EGL_RENDERABLE_TYPE, &renderable);
++        const bool hasEs3 = (renderable & EGL_OPENGL_ES3_BIT) != 0;
 +        const bool hasEs2 = (renderable & EGL_OPENGL_ES2_BIT) != 0;
++        const bool hasGl = (renderable & EGL_OPENGL_BIT) != 0;
 +        const bool hasPbuffer = (surface & EGL_PBUFFER_BIT) != 0;
++        if (hasEs3) {
++            ++es3Count;
++            if (es3Config == EGL_NO_CONFIG_KHR) {
++                es3Config = config;
++            }
++        }
 +        if (hasEs2) {
 +            ++es2Count;
 +            if (es2Config == EGL_NO_CONFIG_KHR) {
 +                es2Config = config;
 +            }
 +        }
++        if (hasGl) {
++            ++glCount;
++            if (glConfig == EGL_NO_CONFIG_KHR) {
++                glConfig = config;
++            }
++        }
 +        if (hasPbuffer) {
 +            ++pbufferCount;
-+        }
-+        if (hasEs2 && hasPbuffer) {
-+            ++es2PbufferCount;
-+            if (es2PbufferConfig == EGL_NO_CONFIG_KHR) {
++            if (hasEs3 && es3PbufferConfig == EGL_NO_CONFIG_KHR) {
++                es3PbufferConfig = config;
++            }
++            if (hasEs2 && es2PbufferConfig == EGL_NO_CONFIG_KHR) {
 +                es2PbufferConfig = config;
++            }
++            if (hasGl && glPbufferConfig == EGL_NO_CONFIG_KHR) {
++                glPbufferConfig = config;
 +            }
 +        }
 +        if (i < 8) {
@@ -106,13 +164,27 @@
 +        }
 +    }
 +    qCWarning(KWIN_OPENGL).nospace() << "Anland EGL config summary total=" << count
++                                      << " es3=" << es3Count
 +                                      << " es2=" << es2Count
-+                                      << " pbuffer=" << pbufferCount
-+                                      << " es2Pbuffer=" << es2PbufferCount;
++                                      << " gl=" << glCount
++                                      << " pbuffer=" << pbufferCount;
 +
-+    const EGLConfig chosen = es2PbufferConfig != EGL_NO_CONFIG_KHR ? es2PbufferConfig : es2Config;
++    EGLConfig chosen = EGL_NO_CONFIG_KHR;
++    if (es3PbufferConfig != EGL_NO_CONFIG_KHR) {
++        chosen = es3PbufferConfig;
++    } else if (es2PbufferConfig != EGL_NO_CONFIG_KHR) {
++        chosen = es2PbufferConfig;
++    } else if (glPbufferConfig != EGL_NO_CONFIG_KHR) {
++        chosen = glPbufferConfig;
++    } else if (es3Config != EGL_NO_CONFIG_KHR) {
++        chosen = es3Config;
++    } else if (es2Config != EGL_NO_CONFIG_KHR) {
++        chosen = es2Config;
++    } else if (glConfig != EGL_NO_CONFIG_KHR) {
++        chosen = glConfig;
++    }
 +    if (chosen == EGL_NO_CONFIG_KHR) {
-+        qCWarning(KWIN_OPENGL) << "Anland EGL found no ES2 config";
++        qCWarning(KWIN_OPENGL) << "Anland EGL found no usable config";
 +        return EGL_NO_CONFIG_KHR;
 +    }
 +    qCWarning(KWIN_OPENGL).nospace() << "Anland EGL chose enumerated config=" << static_cast<void *>(chosen);
