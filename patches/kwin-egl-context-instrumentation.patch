@@ -1,0 +1,24 @@
+diff --git a/src/opengl/eglcontext.cpp b/src/opengl/eglcontext.cpp
+index b48068c..7ca7c8d 100644
+--- a/src/opengl/eglcontext.cpp
++++ b/src/opengl/eglcontext.cpp
+@@ -243,6 +243,10 @@ bool EglContext::isValid() const
+     gles->setVersion(2);
+     candidates.push_back(std::move(gles));
+ 
++    qCWarning(KWIN_OPENGL).nospace() << "Anland EGL context candidates=" << candidates.size()
++                                      << " display=" << static_cast<void *>(display->handle())
++                                      << " config=" << static_cast<void *>(config)
++                                      << " shared=" << static_cast<void *>(sharedContext);
+     for (const auto &candidate : candidates) {
+         const auto attribs = candidate->build();
+         ::EGLContext ctx = eglCreateContext(display->handle(), config, sharedContext, attribs.data());
+@@ -250,6 +254,8 @@ bool EglContext::isValid() const
+             qCDebug(KWIN_OPENGL) << "Created EGL context with attributes:" << candidate.get();
+             return ctx;
+         }
++        qCWarning(KWIN_OPENGL).nospace() << "Anland EGL context candidate failed error="
++                                          << getEglErrorString() << " attributes=" << candidate.get();
+     }
+     qCCritical(KWIN_OPENGL) << "Create Context failed" << getEglErrorString();
+     return EGL_NO_CONTEXT;
