@@ -42,13 +42,18 @@
      return ret;
 --- a/src/opengl/egldisplay.cpp
 +++ b/src/opengl/egldisplay.cpp
-@@ -179,6 +179,24 @@
+@@ -179,6 +179,29 @@
      return m_handle;
  }
  
 +EGLConfig EglDisplay::chooseSurfacelessConfig() const
 +{
++    EGLint total = 0;
++    eglGetConfigs(m_handle, nullptr, 0, &total);
++    qCWarning(KWIN_OPENGL).nospace() << "Anland EGL configs total=" << total
++                                     << " chooseSurface=PBUFFER chooseEs=2";
 +    const EGLint attributes[] = {
++        EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
 +        EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
 +        EGL_NONE,
 +    };
