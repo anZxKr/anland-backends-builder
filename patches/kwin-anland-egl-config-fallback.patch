@@ -42,7 +42,15 @@
      return ret;
 --- a/src/opengl/egldisplay.cpp
 +++ b/src/opengl/egldisplay.cpp
-@@ -179,6 +179,29 @@
+@@ -17,6 +17,7 @@
+ #include "utils/envvar.h"
+ 
+ #include <QOpenGLContext>
++#include <QString>
+ #include <drm_fourcc.h>
+ 
+ #ifndef EGL_DRM_RENDER_NODE_FILE_EXT
+@@ -179,6 +180,71 @@
      return m_handle;
  }
  
@@ -50,23 +58,65 @@
 +{
 +    EGLint total = 0;
 +    eglGetConfigs(m_handle, nullptr, 0, &total);
-+    qCWarning(KWIN_OPENGL).nospace() << "Anland EGL configs total=" << total
-+                                     << " chooseSurface=PBUFFER chooseEs=2";
-+    const EGLint attributes[] = {
-+        EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
-+        EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
-+        EGL_NONE,
-+    };
-+    EGLConfig config = EGL_NO_CONFIG_KHR;
++    qCWarning(KWIN_OPENGL).nospace() << "Anland EGL configs total=" << total;
++
++    QList<EGLConfig> configs;
++    configs.resize(total);
 +    EGLint count = 0;
-+    if (eglChooseConfig(m_handle, attributes, &config, 1, &count) != EGL_TRUE || count < 1) {
-+        qCWarning(KWIN_OPENGL).nospace() << "Anland EGL chooseConfig failed error=" << getEglErrorString()
++    if (eglGetConfigs(m_handle, configs.data(), total, &count) != EGL_TRUE || count < 1) {
++        qCWarning(KWIN_OPENGL).nospace() << "Anland EGL getConfigs failed error=" << getEglErrorString()
 +                                         << " count=" << count;
 +        return EGL_NO_CONFIG_KHR;
 +    }
-+    qCDebug(KWIN_OPENGL).nospace() << "Anland EGL chose config=" << static_cast<void *>(config)
-+                                   << " count=" << count;
-+    return config;
++    configs.resize(count);
++
++    int es2Count = 0;
++    int pbufferCount = 0;
++    int es2PbufferCount = 0;
++    EGLConfig es2Config = EGL_NO_CONFIG_KHR;
++    EGLConfig es2PbufferConfig = EGL_NO_CONFIG_KHR;
++    for (int i = 0; i < configs.size(); ++i) {
++        const EGLConfig config = configs[i];
++        EGLint surface = 0;
++        EGLint renderable = 0;
++        eglGetConfigAttrib(m_handle, config, EGL_SURFACE_TYPE, &surface);
++        eglGetConfigAttrib(m_handle, config, EGL_RENDERABLE_TYPE, &renderable);
++        const bool hasEs2 = (renderable & EGL_OPENGL_ES2_BIT) != 0;
++        const bool hasPbuffer = (surface & EGL_PBUFFER_BIT) != 0;
++        if (hasEs2) {
++            ++es2Count;
++            if (es2Config == EGL_NO_CONFIG_KHR) {
++                es2Config = config;
++            }
++        }
++        if (hasPbuffer) {
++            ++pbufferCount;
++        }
++        if (hasEs2 && hasPbuffer) {
++            ++es2PbufferCount;
++            if (es2PbufferConfig == EGL_NO_CONFIG_KHR) {
++                es2PbufferConfig = config;
++            }
++        }
++        if (i < 8) {
++            qCWarning(KWIN_OPENGL).nospace() << "Anland EGL config index=" << i
++                                              << " config=" << static_cast<void *>(config)
++                                              << " surface=0x" << QString::number(surface, 16)
++                                              << " renderable=0x" << QString::number(renderable, 16);
++        }
++    }
++    qCWarning(KWIN_OPENGL).nospace() << "Anland EGL config summary total=" << count
++                                      << " es2=" << es2Count
++                                      << " pbuffer=" << pbufferCount
++                                      << " es2Pbuffer=" << es2PbufferCount;
++
++    const EGLConfig chosen = es2PbufferConfig != EGL_NO_CONFIG_KHR ? es2PbufferConfig : es2Config;
++    if (chosen == EGL_NO_CONFIG_KHR) {
++        qCWarning(KWIN_OPENGL) << "Anland EGL found no ES2 config";
++        return EGL_NO_CONFIG_KHR;
++    }
++    qCWarning(KWIN_OPENGL).nospace() << "Anland EGL chose enumerated config=" << static_cast<void *>(chosen);
++    return chosen;
 +}
 +
  bool EglDisplay::hasExtension(const QByteArray &name) const
