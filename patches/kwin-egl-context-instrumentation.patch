@@ -1,7 +1,10 @@
 --- a/src/opengl/eglcontext.cpp
 +++ b/src/opengl/eglcontext.cpp
-@@ -25,6 +25,13 @@
+@@ -23,8 +23,19 @@
+ #include "utils/common.h"
+ 
  #include <QOpenGLContext>
++#include <QString>
  #include <drm_fourcc.h>
  
 +#ifndef EGL_CONTEXT_MAJOR_VERSION_KHR
@@ -10,11 +13,67 @@
 +#ifndef EGL_CONTEXT_MINOR_VERSION_KHR
 +#define EGL_CONTEXT_MINOR_VERSION_KHR 0x30FB
 +#endif
++#ifndef EGL_OPENGL_ES3_BIT
++#define EGL_OPENGL_ES3_BIT 0x0040
++#endif
 +
  namespace KWin
  {
  
-@@ -243,6 +250,10 @@
+@@ -175,11 +186,51 @@
+ 
+ ::EGLContext EglContext::createContext(EglDisplay *display, EGLConfig config, ::EGLContext sharedContext)
+ {
++    EGLint renderable = 0;
++    bool desktopGlConfig = false;
++    if (config != EGL_NO_CONFIG_KHR) {
++        eglGetConfigAttrib(display->handle(), config, EGL_RENDERABLE_TYPE, &renderable);
++        desktopGlConfig = (renderable & (EGL_OPENGL_ES2_BIT | EGL_OPENGL_ES3_BIT)) == 0
++            && (renderable & EGL_OPENGL_BIT) != 0;
++    }
++
++    if (desktopGlConfig) {
++        qCWarning(KWIN_OPENGL).nospace() << "Anland EGL using OpenGL API for config="
++                                         << static_cast<void *>(config)
++                                         << " renderable=0x" << QString::number(renderable, 16)
++                                         << " shared=" << static_cast<void *>(sharedContext);
++        if (eglBindAPI(EGL_OPENGL_API) == EGL_FALSE) {
++            qCCritical(KWIN_OPENGL).nospace() << "Couldn't bind OpenGL EGL API error="
++                                              << getEglErrorString();
++            return nullptr;
++        }
++        const EGLint attributes[] = {
++            EGL_CONTEXT_MAJOR_VERSION_KHR, 2,
++            EGL_CONTEXT_MINOR_VERSION_KHR, 0,
++            EGL_NONE,
++        };
++        ::EGLContext ctx = eglCreateContext(display->handle(), config, sharedContext, attributes);
++        if (!ctx && sharedContext != EGL_NO_CONTEXT) {
++            qCWarning(KWIN_OPENGL) << "Anland EGL OpenGL context retrying without share context";
++            ctx = eglCreateContext(display->handle(), config, EGL_NO_CONTEXT, attributes);
++        }
++        if (ctx == EGL_NO_CONTEXT) {
++            qCWarning(KWIN_OPENGL).nospace() << "Anland EGL OpenGL context failed error="
++                                             << getEglErrorString();
++            return nullptr;
++        }
++        qCWarning(KWIN_OPENGL).nospace() << "Anland EGL OpenGL context created with config="
++                                         << static_cast<void *>(config)
++                                         << " context=" << static_cast<void *>(ctx);
++        return ctx;
++    }
++
+     // Creating a Vulkan instance can change the current EGL API,
+     // so we must always call this explicitly right before creating
+     // the context, or the wrong API may be chosen
+     if (eglBindAPI(EGL_OPENGL_ES_API) == EGL_FALSE) {
+-        qCCritical(KWIN_OPENGL, "Couldn't bind EGL API!");
++        qCCritical(KWIN_OPENGL).nospace() << "Couldn't bind GLES EGL API error="
++                                          << getEglErrorString();
+         return nullptr;
+     }
+ 
+@@ -243,6 +294,10 @@
      gles->setVersion(2);
      candidates.push_back(std::move(gles));
  
@@ -25,7 +84,7 @@
      for (const auto &candidate : candidates) {
          const auto attribs = candidate->build();
          ::EGLContext ctx = eglCreateContext(display->handle(), config, sharedContext, attribs.data());
-@@ -250,7 +261,39 @@
+@@ -250,7 +305,39 @@
              qCDebug(KWIN_OPENGL) << "Created EGL context with attributes:" << candidate.get();
              return ctx;
          }
