@@ -1,6 +1,8 @@
+diff --git a/src/opengl/eglcontext.cpp b/src/opengl/eglcontext.cpp
+index b48068c..c36b4a1 100644
 --- a/src/opengl/eglcontext.cpp
 +++ b/src/opengl/eglcontext.cpp
-@@ -23,26 +23,72 @@
+@@ -23,8 +23,19 @@
  #include "utils/common.h"
  
  #include <QOpenGLContext>
@@ -20,24 +22,7 @@
  namespace KWin
  {
  
- EglContext *EglContext::s_currentContext = nullptr;
-+thread_local bool s_anlandOpenGLApi = false;
-+
-+static void restoreAnlandGlesApi(EglDisplay *display)
-+{
-+    if (!s_anlandOpenGLApi) {
-+        return;
-+    }
-+    if (display) {
-+        eglMakeCurrent(display->handle(), EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-+    }
-+    if (eglBindAPI(EGL_OPENGL_ES_API) == EGL_FALSE) {
-+        qCWarning(KWIN_OPENGL).nospace() << "Anland EGL restore GLES API failed error="
-+                                         << getEglErrorString();
-+    }
-+    s_anlandOpenGLApi = false;
-+}
- 
+@@ -33,16 +44,33 @@ EglContext *EglContext::s_currentContext = nullptr;
  std::shared_ptr<EglContext> EglContext::create(EglDisplay *display, EGLConfig config, const std::shared_ptr<EglContext> &shareContext)
  {
      auto handle = createContext(display, config, shareContext ? shareContext->handle() : EGL_NO_CONTEXT);
@@ -50,7 +35,6 @@
 +        qCWarning(KWIN_OPENGL).nospace() << "Anland EGL makeCurrent failed error="
 +                                         << getEglErrorString();
          eglDestroyContext(display->handle(), handle);
-+        restoreAnlandGlesApi(display);
          return nullptr;
      }
 +    qCWarning(KWIN_OPENGL).nospace() << "Anland EGL makeCurrent succeeded context="
@@ -70,123 +54,137 @@
 +    const bool supported = ret->checkSupported();
 +    qCWarning(KWIN_OPENGL).nospace() << "Anland EGL checkSupported=" << supported;
 +    if (!supported) {
-+        restoreAnlandGlesApi(display);
          return nullptr;
      }
      return ret;
-@@ -175,11 +221,53 @@
+@@ -175,84 +203,38 @@ bool EglContext::isValid() const
  
  ::EGLContext EglContext::createContext(EglDisplay *display, EGLConfig config, ::EGLContext sharedContext)
  {
+-    // Creating a Vulkan instance can change the current EGL API,
+-    // so we must always call this explicitly right before creating
+-    // the context, or the wrong API may be chosen
+-    if (eglBindAPI(EGL_OPENGL_ES_API) == EGL_FALSE) {
+-        qCCritical(KWIN_OPENGL, "Couldn't bind EGL API!");
+-        return nullptr;
 +    EGLint renderable = 0;
-+    bool desktopGlConfig = false;
 +    if (config != EGL_NO_CONFIG_KHR) {
 +        eglGetConfigAttrib(display->handle(), config, EGL_RENDERABLE_TYPE, &renderable);
-+        desktopGlConfig = (renderable & (EGL_OPENGL_ES2_BIT | EGL_OPENGL_ES3_BIT)) == 0
-+            && (renderable & EGL_OPENGL_BIT) != 0;
-+    }
-+
-+    if (desktopGlConfig) {
-+        qCWarning(KWIN_OPENGL).nospace() << "Anland EGL using OpenGL API for config="
-+                                         << static_cast<void *>(config)
-+                                         << " renderable=0x" << QString::number(renderable, 16)
-+                                         << " shared=" << static_cast<void *>(sharedContext);
-+        if (eglBindAPI(EGL_OPENGL_API) == EGL_FALSE) {
-+            qCCritical(KWIN_OPENGL).nospace() << "Couldn't bind OpenGL EGL API error="
-+                                              << getEglErrorString();
-+            return nullptr;
-+        }
-+        s_anlandOpenGLApi = true;
-+        const EGLint attributes[] = {
-+            EGL_CONTEXT_MAJOR_VERSION_KHR, 2,
-+            EGL_CONTEXT_MINOR_VERSION_KHR, 0,
-+            EGL_NONE,
-+        };
-+        ::EGLContext ctx = eglCreateContext(display->handle(), config, sharedContext, attributes);
-+        if (!ctx && sharedContext != EGL_NO_CONTEXT) {
-+            qCWarning(KWIN_OPENGL) << "Anland EGL OpenGL context retrying without share context";
-+            ctx = eglCreateContext(display->handle(), config, EGL_NO_CONTEXT, attributes);
-+        }
-+        if (ctx == EGL_NO_CONTEXT) {
-+            qCWarning(KWIN_OPENGL).nospace() << "Anland EGL OpenGL context failed error="
-+                                             << getEglErrorString();
-+            restoreAnlandGlesApi(display);
-+            return nullptr;
-+        }
-+        qCWarning(KWIN_OPENGL).nospace() << "Anland EGL OpenGL context created with config="
-+                                         << static_cast<void *>(config)
-+                                         << " context=" << static_cast<void *>(ctx);
-+        return ctx;
-+    }
-+
-     // Creating a Vulkan instance can change the current EGL API,
-     // so we must always call this explicitly right before creating
-     // the context, or the wrong API may be chosen
-     if (eglBindAPI(EGL_OPENGL_ES_API) == EGL_FALSE) {
--        qCCritical(KWIN_OPENGL, "Couldn't bind EGL API!");
-+        qCCritical(KWIN_OPENGL).nospace() << "Couldn't bind GLES EGL API error="
+     }
+-
+-    const bool haveRobustness = display->hasExtension(QByteArrayLiteral("EGL_EXT_create_context_robustness"));
+-    const bool haveCreateContext = display->hasExtension(QByteArrayLiteral("EGL_KHR_create_context"));
+-    const bool haveContextPriority = display->hasExtension(QByteArrayLiteral("EGL_IMG_context_priority"));
+-    const bool haveRealtimePriority = display->hasExtension(QByteArrayLiteral("EGL_NV_context_priority_realtime"));
+-    const bool haveResetOnVideoMemoryPurge = display->hasExtension(QByteArrayLiteral("EGL_NV_robustness_video_memory_purge"));
+-
+-    std::vector<std::unique_ptr<AbstractOpenGLContextAttributeBuilder>> candidates;
+-    if (haveCreateContext && haveRobustness && haveContextPriority && haveResetOnVideoMemoryPurge) {
+-        if (haveRealtimePriority) {
+-            auto glesRobustPriority = std::make_unique<EglOpenGLESContextAttributeBuilder>();
+-            glesRobustPriority->setResetOnVideoMemoryPurge(true);
+-            glesRobustPriority->setVersion(2);
+-            glesRobustPriority->setRobust(true);
+-            glesRobustPriority->setRealTimePriority(true);
+-            candidates.push_back(std::move(glesRobustPriority));
+-        }
+-        auto glesRobustPriority = std::make_unique<EglOpenGLESContextAttributeBuilder>();
+-        glesRobustPriority->setResetOnVideoMemoryPurge(true);
+-        glesRobustPriority->setVersion(2);
+-        glesRobustPriority->setRobust(true);
+-        glesRobustPriority->setHighPriority(true);
+-        candidates.push_back(std::move(glesRobustPriority));
+-    }
+-
+-    if (haveCreateContext && haveRobustness && haveContextPriority) {
+-        if (haveRealtimePriority) {
+-            auto glesRobustPriority = std::make_unique<EglOpenGLESContextAttributeBuilder>();
+-            glesRobustPriority->setVersion(2);
+-            glesRobustPriority->setRobust(true);
+-            glesRobustPriority->setRealTimePriority(true);
+-            candidates.push_back(std::move(glesRobustPriority));
+-        }
+-        auto glesRobustPriority = std::make_unique<EglOpenGLESContextAttributeBuilder>();
+-        glesRobustPriority->setVersion(2);
+-        glesRobustPriority->setRobust(true);
+-        glesRobustPriority->setHighPriority(true);
+-        candidates.push_back(std::move(glesRobustPriority));
+-    }
+-    if (haveCreateContext && haveRobustness) {
+-        auto glesRobust = std::make_unique<EglOpenGLESContextAttributeBuilder>();
+-        glesRobust->setVersion(2);
+-        glesRobust->setRobust(true);
+-        candidates.push_back(std::move(glesRobust));
++    qCWarning(KWIN_OPENGL).nospace() << "Anland EGL using OpenGL API for config="
++                                     << static_cast<void *>(config)
++                                     << " renderable=0x" << QString::number(renderable, 16)
++                                     << " shared=" << static_cast<void *>(sharedContext);
++    if (eglBindAPI(EGL_OPENGL_API) == EGL_FALSE) {
++        qCCritical(KWIN_OPENGL).nospace() << "Couldn't bind OpenGL EGL API error="
 +                                          << getEglErrorString();
-         return nullptr;
++        return nullptr;
      }
- 
-@@ -243,6 +331,10 @@
-     gles->setVersion(2);
-     candidates.push_back(std::move(gles));
- 
-+    qCWarning(KWIN_OPENGL).nospace() << "Anland EGL context candidates=" << candidates.size()
-+                                      << " display=" << static_cast<void *>(display->handle())
-+                                      << " config=" << static_cast<void *>(config)
-+                                      << " shared=" << static_cast<void *>(sharedContext);
-     for (const auto &candidate : candidates) {
-         const auto attribs = candidate->build();
-         ::EGLContext ctx = eglCreateContext(display->handle(), config, sharedContext, attribs.data());
-@@ -250,7 +342,39 @@
-             qCDebug(KWIN_OPENGL) << "Created EGL context with attributes:" << candidate.get();
-             return ctx;
-         }
-+        qCWarning(KWIN_OPENGL).nospace() << "Anland EGL context candidate failed error="
-+                                          << getEglErrorString() << " attributes=" << candidate.get();
-+    }
-+    if (config != EGL_NO_CONFIG_KHR) {
-+        qCWarning(KWIN_OPENGL).nospace() << "Anland EGL GLES candidates failed on config="
-+                                         << static_cast<void *>(config)
-+                                         << "; trying OpenGL API";
-+        if (eglBindAPI(EGL_OPENGL_API) == EGL_TRUE) {
-+            const EGLint attributes[] = {
-+                EGL_CONTEXT_MAJOR_VERSION_KHR, 2,
-+                EGL_CONTEXT_MINOR_VERSION_KHR, 0,
-+                EGL_NONE,
-+            };
-+            ::EGLContext ctx = eglCreateContext(display->handle(), config, sharedContext, attributes);
-+            if (!ctx && sharedContext != EGL_NO_CONTEXT) {
-+                qCWarning(KWIN_OPENGL) << "Anland EGL OpenGL context retrying without share context";
-+                ctx = eglCreateContext(display->handle(), config, EGL_NO_CONTEXT, attributes);
-+            }
-+            if (ctx != EGL_NO_CONTEXT) {
-+                qCWarning(KWIN_OPENGL).nospace() << "Anland EGL OpenGL context created with config="
-+                                                 << static_cast<void *>(config)
-+                                                 << " context=" << static_cast<void *>(ctx);
-+                return ctx;
-+            }
-+            qCWarning(KWIN_OPENGL).nospace() << "Anland EGL OpenGL context failed error="
-+                                             << getEglErrorString();
-+            eglBindAPI(EGL_OPENGL_ES_API);
-+        } else {
-+            qCWarning(KWIN_OPENGL).nospace() << "Anland EGL could not bind OpenGL API error="
-+                                             << getEglErrorString();
-+        }
+-    if (haveContextPriority) {
+-        if (haveRealtimePriority) {
+-            auto glesPriority = std::make_unique<EglOpenGLESContextAttributeBuilder>();
+-            glesPriority->setVersion(2);
+-            glesPriority->setRealTimePriority(true);
+-            candidates.push_back(std::move(glesPriority));
+-        }
+-        auto glesPriority = std::make_unique<EglOpenGLESContextAttributeBuilder>();
+-        glesPriority->setVersion(2);
+-        glesPriority->setHighPriority(true);
+-        candidates.push_back(std::move(glesPriority));
++    const EGLint attributes[] = {
++        EGL_CONTEXT_MAJOR_VERSION_KHR, 2,
++        EGL_CONTEXT_MINOR_VERSION_KHR, 0,
++        EGL_NONE,
++    };
++    ::EGLContext ctx = eglCreateContext(display->handle(), config, sharedContext, attributes);
++    if (!ctx && sharedContext != EGL_NO_CONTEXT) {
++        qCWarning(KWIN_OPENGL) << "Anland EGL OpenGL context retrying without share context";
++        ctx = eglCreateContext(display->handle(), config, EGL_NO_CONTEXT, attributes);
      }
-+
-     qCCritical(KWIN_OPENGL) << "Create Context failed" << getEglErrorString();
-     return EGL_NO_CONTEXT;
+-    auto gles = std::make_unique<EglOpenGLESContextAttributeBuilder>();
+-    gles->setVersion(2);
+-    candidates.push_back(std::move(gles));
+-
+-    for (const auto &candidate : candidates) {
+-        const auto attribs = candidate->build();
+-        ::EGLContext ctx = eglCreateContext(display->handle(), config, sharedContext, attribs.data());
+-        if (ctx != EGL_NO_CONTEXT) {
+-            qCDebug(KWIN_OPENGL) << "Created EGL context with attributes:" << candidate.get();
+-            return ctx;
+-        }
++    if (ctx == EGL_NO_CONTEXT) {
++        qCWarning(KWIN_OPENGL).nospace() << "Anland EGL OpenGL context failed error="
++                                         << getEglErrorString();
++        return nullptr;
+     }
+-    qCCritical(KWIN_OPENGL) << "Create Context failed" << getEglErrorString();
+-    return EGL_NO_CONTEXT;
++    qCWarning(KWIN_OPENGL).nospace() << "Anland EGL OpenGL context created with config="
++                                     << static_cast<void *>(config)
++                                     << " context=" << static_cast<void *>(ctx);
++    return ctx;
  }
-@@ -409,13 +533,18 @@
-     const bool supports3DTextures = hasVersion(Version(3, 0)) || hasOpenglExtension("GL_OES_texture_3D");
-     const bool supportsUnpack = hasOpenglExtension(QByteArrayLiteral("GL_EXT_unpack_subimage"));
-     const bool supportsBGRADownload = hasOpenglExtension(QByteArrayLiteral("GL_EXT_read_format_bgra"));
+ 
+ std::shared_ptr<GLTexture> EglContext::importDmaBufAsTexture(const DmaBufAttributes &attributes) const
+@@ -406,16 +388,23 @@ GLPlatform *EglContext::glPlatform() const
+ 
+ bool EglContext::checkSupported() const
+ {
+-    const bool supports3DTextures = hasVersion(Version(3, 0)) || hasOpenglExtension("GL_OES_texture_3D");
+-    const bool supportsUnpack = hasOpenglExtension(QByteArrayLiteral("GL_EXT_unpack_subimage"));
+-    const bool supportsBGRADownload = hasOpenglExtension(QByteArrayLiteral("GL_EXT_read_format_bgra"));
++    const bool coreGl3 = hasVersion(Version(3, 0));
++    const bool supports3DTextures = coreGl3 || hasOpenglExtension("GL_OES_texture_3D");
++    const bool supportsUnpack = hasOpenglExtension(QByteArrayLiteral("GL_EXT_unpack_subimage")) || coreGl3;
++    const bool supportsBGRADownload = hasOpenglExtension(QByteArrayLiteral("GL_EXT_read_format_bgra")) || coreGl3;
 +    qCWarning(KWIN_OPENGL).nospace() << "Anland EGL checkSupported parts 3d=" << supports3DTextures
 +                                     << " unpack=" << supportsUnpack
-+                                     << " bgra=" << supportsBGRADownload;
++                                     << " bgra=" << supportsBGRADownload
++                                     << " coreGl3=" << coreGl3;
  
      if (!supports3DTextures || !supportsUnpack || !supportsBGRADownload) {
          return false;
