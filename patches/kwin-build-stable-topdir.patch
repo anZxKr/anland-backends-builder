@@ -1,0 +1,16 @@
+diff --git a/producers/kde/Fedora44_v5/build.sh b/producers/kde/Fedora44_v5/build.sh
+index 0617fbd..6e54b7d 100755
+--- a/producers/kde/Fedora44_v5/build.sh
++++ b/producers/kde/Fedora44_v5/build.sh
+@@ -114,8 +114,9 @@ build_pkg_rpm() {
+     ) || die "cannot inspect $srpm"
+     [ "$source_name" = "$src" ] && [ "$sourcepackage" = 1 ] \
+         || die "unexpected source package identity: $source_name-$source_version-$source_release"
+-    LAST_BUILT_TOPDIR="$(mktemp -d "$WORKDIR/${src}-${source_version}-${source_release}.XXXXXX")" \
+-        || die "cannot create SRPM build directory"
++    LAST_BUILT_TOPDIR="$WORKDIR/${src}-${source_version}-${source_release}"
++    rm -rf "$LAST_BUILT_TOPDIR" || die "cannot clean SRPM build directory"
++    mkdir -p "$LAST_BUILT_TOPDIR" || die "cannot create SRPM build directory"
+     topdir="$LAST_BUILT_TOPDIR"
+ 
+     log "Installing build dependencies for '$src'"

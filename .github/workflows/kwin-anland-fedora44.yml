@@ -43,7 +43,7 @@ jobs:
             .cache/dnf
             .cache/anland-build
             .cache/ccache
-          key: fedora44-kwin-${{ hashFiles('anland/producers/kde/**', 'anland/common/**', 'anland/libdisplay_producer/**', 'builder/patches/kwin-anland-surfaceless-display.patch') }}
+          key: fedora44-kwin-${{ hashFiles('anland/producers/kde/**', 'anland/common/**', 'anland/libdisplay_producer/**', 'builder/patches/kwin-anland-surfaceless-display.patch', 'builder/patches/kwin-anland-vulkan-selection.patch', 'builder/patches/kwin-build-stable-topdir.patch') }}
           restore-keys: |
             fedora44-kwin-
 
@@ -52,6 +52,15 @@ jobs:
 
       - name: Add surfaceless display selection to KWin patch
         run: cat builder/patches/kwin-anland-surfaceless-display.patch >> anland/producers/kde/Fedora44_v5/kwin.patch
+
+      - name: Add Vulkan device selection fix to KWin patch
+        run: cat builder/patches/kwin-anland-vulkan-selection.patch >> anland/producers/kde/Fedora44_v5/kwin.patch
+
+      - name: Stabilize KWin RPM topdir for ccache
+        run: patch -p1 -d anland < builder/patches/kwin-build-stable-topdir.patch
+
+      - name: Show KWin patch digests
+        run: sha256sum builder/patches/kwin-anland-*.patch builder/patches/kwin-build-stable-topdir.patch anland/producers/kde/Fedora44_v5/kwin.patch
 
       - name: Install podman
         run: sudo apt-get update && sudo apt-get install -y podman curl
@@ -73,7 +82,10 @@ jobs:
               grep -q "VERSION_ID=44" /etc/os-release
               dnf -y install git sudo ccache
               export CCACHE_DIR=/home/builder/.cache/ccache
-              ccache -z || true
+              export CCACHE_BASEDIR=/home/builder/.cache/anland-fedora44-rpmbuild
+              export CCACHE_NOHASHDIR=1
+              export CCACHE_COMPRESS=1
+              export CCACHE_MAXSIZE=2G
               trap "ccache -s || true" EXIT
               mkdir -p /usr/local/lib/ccache
               for compiler in cc c gcc g++; do ln -sf /usr/bin/ccache "/usr/local/lib/ccache/$compiler"; done
@@ -99,10 +111,12 @@ jobs:
                 export XDG_CACHE_HOME=/home/builder/.cache
                 export XDG_STATE_HOME=/home/builder/.cache/state
                 export CCACHE_DIR=/home/builder/.cache/ccache
+                export CCACHE_BASEDIR=/home/builder/.cache/anland-fedora44-rpmbuild
+                export CCACHE_NOHASHDIR=1
+                export CCACHE_COMPRESS=1
                 export CCACHE_MAXSIZE=2G
                 export PATH=/usr/local/lib/ccache:$PATH
                 command -v c++
-                ccache -z || true
                 cd $DIR
                 ANLAND_INSTALL=0 ANLAND_LOCK_PACKAGES=0 BUILD_XWAYLAND=0 JOBS=4 bash build.sh
               "
