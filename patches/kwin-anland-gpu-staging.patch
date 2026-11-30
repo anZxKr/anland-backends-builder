@@ -60,7 +60,7 @@ index 6a6e882..0daf60a 100644
      m_reconnectTimer->stop();
  
 diff --git a/producers/kde/anland_backend/src/backends/anland/anland_egl_backend.cpp b/producers/kde/anland_backend/src/backends/anland/anland_egl_backend.cpp
-index 5c844fb..d2c68b7 100644
+index 5c844fb..83f7d2b 100644
 --- a/producers/kde/anland_backend/src/backends/anland/anland_egl_backend.cpp
 +++ b/producers/kde/anland_backend/src/backends/anland/anland_egl_backend.cpp
 @@ -6,6 +6,7 @@
@@ -109,7 +109,7 @@ index 5c844fb..d2c68b7 100644
          if (!texture) {
              qCWarning(KWIN_ANLAND) << "failed to import dmabuf" << i << "as texture";
              releaseBuffers();
-@@ -251,12 +274,39 @@ std::optional<OutputLayerBeginFrameInfo> AnlandEglLayer::doBeginFrame()
+@@ -251,12 +274,44 @@ std::optional<OutputLayerBeginFrameInfo> AnlandEglLayer::doBeginFrame()
      }
      m_currentIndex = index;
  
@@ -132,13 +132,18 @@ index 5c844fb..d2c68b7 100644
 +    }
 +
 +    const int fd = anland_device_take_slot_fence(m_device);
++    if (fd == -1) {
++        // The first SLOT_READY carries no release fence. There is nothing to wait for.
++        return true;
++    }
 +    if (fd < 0) {
-+        // -2 means no slot fence is pending; any other error is a lost session.
-+        return fd == -2;
++        // -2 means the selected slot has not been released yet. Skip this frame
++        // instead of rendering into a buffer the consumer may still be using.
++        qCDebug(KWIN_ANLAND) << "GPU staging slot not released yet";
++        return false;
 +    }
 +
-+    EGLNativeFence fence = EGLNativeFence::importFence(m_backend->eglDisplayObject(), FileDescriptor(fd));
-+    if (!fence.isValid() || !fence.waitSync()) {
++    if (!waitNativeFence(m_backend->eglDisplayObject(), fd)) {
 +        qCWarning(KWIN_ANLAND) << "failed to queue GPU wait for consumer release fence";
 +        anland_device_force_fallback(m_device);
 +        return false;
@@ -163,24 +168,55 @@ index 1c65777..0e0da59 100644
      AnlandOutput *m_output;
 diff --git a/producers/kde/anland_backend/src/backends/anland/anland_gpu_staging.cpp b/producers/kde/anland_backend/src/backends/anland/anland_gpu_staging.cpp
 new file mode 100644
-index 0000000..1cbbdfd
+index 0000000..a8436e6
 --- /dev/null
 +++ b/producers/kde/anland_backend/src/backends/anland/anland_gpu_staging.cpp
-@@ -0,0 +1,95 @@
+@@ -0,0 +1,126 @@
 +/*
 +    SPDX-License-Identifier: GPL-2.0-or-later
 +*/
 +
 +#include "anland_gpu_staging.h"
 +
++#include "opengl/egldisplay.h"
++#include "utils/filedescriptor.h"
++
 +#include <QByteArray>
 +
 +#include <dlfcn.h>
++#include <epoxy/egl.h>
++
++#ifndef EGL_ANDROID_native_fence_sync
++#define EGL_SYNC_NATIVE_FENCE_ANDROID 0x3144
++#endif
 +
 +namespace KWin
 +{
 +
 +using ScopeFn = int (*)(int);
++
++bool waitNativeFence(EglDisplay *display, int fd)
++{
++    if (!display || fd < 0) {
++        return false;
++    }
++
++    FileDescriptor owned(fd);
++    const EGLint attributes[] = {
++        EGL_SYNC_NATIVE_FENCE_ANDROID, owned.get(),
++        EGL_NONE,
++    };
++    EGLSyncKHR sync = eglCreateSyncKHR(display->handle(), EGL_SYNC_NATIVE_FENCE_ANDROID, attributes);
++    if (sync == EGL_NO_SYNC_KHR) {
++        return false;
++    }
++    // eglCreateSyncKHR takes ownership of the fd only on success.
++    owned.take();
++
++    const bool ok = eglWaitSync(display->handle(), sync, 0) == EGL_TRUE;
++    eglDestroySyncKHR(display->handle(), sync);
++    return ok;
++}
 +
 +AnlandGpuStagingImport::~AnlandGpuStagingImport()
 +{
@@ -264,10 +300,10 @@ index 0000000..1cbbdfd
 +} // namespace KWin
 diff --git a/producers/kde/anland_backend/src/backends/anland/anland_gpu_staging.h b/producers/kde/anland_backend/src/backends/anland/anland_gpu_staging.h
 new file mode 100644
-index 0000000..f987c2a
+index 0000000..5976c84
 --- /dev/null
 +++ b/producers/kde/anland_backend/src/backends/anland/anland_gpu_staging.h
-@@ -0,0 +1,52 @@
+@@ -0,0 +1,61 @@
 +/*
 +    SPDX-License-Identifier: GPL-2.0-or-later
 +*/
@@ -276,6 +312,15 @@ index 0000000..f987c2a
 +
 +namespace KWin
 +{
++
++class EglDisplay;
++
++/* Import a consumer SYNC_FD and queue the wait on the current GL context.
++ * EGLNativeFence::importFence() cannot be used here: KWin's helper only reports
++ * isValid() for fences it exported itself, so imported sync objects always look
++ * invalid. Keep ownership correct and destroy the sync after eglWaitSync().
++ */
++bool waitNativeFence(EglDisplay *display, int fd);
 +
 +/*
 + * Bridge to the private PanVK hook used by niri for GPU-uncached staging
