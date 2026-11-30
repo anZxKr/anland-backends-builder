@@ -1,0 +1,322 @@
+diff --git a/producers/kde/anland_backend/src/backends/anland/CMakeLists.txt b/producers/kde/anland_backend/src/backends/anland/CMakeLists.txt
+index d8cff70..994ca05 100644
+--- a/producers/kde/anland_backend/src/backends/anland/CMakeLists.txt
++++ b/producers/kde/anland_backend/src/backends/anland/CMakeLists.txt
+@@ -16,6 +16,7 @@ endif()
+ target_sources(kwin PRIVATE
+     anland_backend.cpp
+     anland_egl_backend.cpp
++    anland_gpu_staging.cpp
+     anland_input.cpp
+     anland_logging.cpp
+     anland_output.cpp
+@@ -49,4 +50,4 @@ target_include_directories(kwin PRIVATE
+     ${CMAKE_CURRENT_SOURCE_DIR}/common
+ )
+ # PkgConfig::PipeWire is already resolved at the top level for the screencast plugin.
+-target_link_libraries(kwin PRIVATE Libdrm::Libdrm PkgConfig::PipeWire)
++target_link_libraries(kwin PRIVATE Libdrm::Libdrm PkgConfig::PipeWire ${CMAKE_DL_LIBS})
+diff --git a/producers/kde/anland_backend/src/backends/anland/anland_backend.cpp b/producers/kde/anland_backend/src/backends/anland/anland_backend.cpp
+index 6a6e882..0daf60a 100644
+--- a/producers/kde/anland_backend/src/backends/anland/anland_backend.cpp
++++ b/producers/kde/anland_backend/src/backends/anland/anland_backend.cpp
+@@ -9,6 +9,7 @@
+ #include "anland_audio.h"
+ #include "anland_camera.h"
+ #include "anland_egl_backend.h"
++#include "anland_gpu_staging.h"
+ #include "anland_input.h"
+ #include "anland_logging.h"
+ #include "anland_output.h"
+@@ -860,6 +861,20 @@ void AnlandBackend::onReconnectTimer()
+         return;
+     }
+ 
++    // Negotiate GPU staging before the transport exits fallback. The private
++    // PanVK import hook must come from the ICD already loaded by Zink; if it is
++    // not present, leave the legacy EGL CPU-upload path untouched.
++    auto &gpuStaging = AnlandGpuStagingImport::instance();
++    gpuStaging.refresh();
++    if (gpuStaging.available()) {
++        anland_device_allow_gpu_staging(m_device);
++        static bool s_loggedStagingOptIn = false;
++        if (!s_loggedStagingOptIn) {
++            qCInfo(KWIN_ANLAND) << "Anland GPU staging opt-in active (native PanVK fences)";
++            s_loggedStagingOptIn = true;
++        }
++    }
++
+     // Old-session retirement can exceed one dispatch batch or need a retry.
+     // Keep delivering those events while rendering is inhibited; reconnect
+     // deliberately refuses to reuse buffer identities before they are drained.
+@@ -878,7 +893,8 @@ void AnlandBackend::onReconnectTimer()
+         return;
+     }
+ 
+-    qCInfo(KWIN_ANLAND) << "consumer reconnected";
++    qCInfo(KWIN_ANLAND) << "consumer reconnected"
++                        << (anland_device_uses_gpu_staging(m_device) ? "GPU staging" : "EGL CPU upload");
+     m_inFallback = false;
+     m_reconnectTimer->stop();
+ 
+diff --git a/producers/kde/anland_backend/src/backends/anland/anland_egl_backend.cpp b/producers/kde/anland_backend/src/backends/anland/anland_egl_backend.cpp
+index 5c844fb..d2c68b7 100644
+--- a/producers/kde/anland_backend/src/backends/anland/anland_egl_backend.cpp
++++ b/producers/kde/anland_backend/src/backends/anland/anland_egl_backend.cpp
+@@ -6,6 +6,7 @@
+ */
+ #include "anland_egl_backend.h"
+ #include "anland_backend.h"
++#include "anland_gpu_staging.h"
+ #include "anland_logging.h"
+ #include "anland_output.h"
+ 
+@@ -172,12 +173,34 @@ bool AnlandEglLayer::importBuffers(int count)
+ 
+         // EglBackend::importDmaBufAsTexture() builds the EGLImage and wraps it in
+         // a GLTexture in one step (the 5.27-era manual EGLImageKHR +
+-        // EGLImageTexture(...) dance is gone in 6.x).
++        // EGLImageTexture(...) dance is gone in 6.x). GPU staging must use the
++        // private PanVK scoped import while the staging dmabuf is bound, exactly
++        // as niri does, or Zink sees a cached texture and falls back to CPU blits.
++        const bool gpuStaging = anland_device_uses_gpu_staging(m_device);
++        std::shared_ptr<GLTexture> texture;
++        if (gpuStaging) {
++            auto scopedImport = AnlandGpuStagingImport::instance().scope(attrs.fd[0].get());
++            if (!scopedImport.active()) {
++                qCWarning(KWIN_ANLAND) << "GPU staging import scope unavailable for buffer" << i;
++                releaseBuffers();
++                return false;
++            }
++#ifdef ANLAND_KWIN_68
++            texture = m_backend->openglContext()->importDmaBufAsTexture(attrs);
++#else
++            texture = m_backend->importDmaBufAsTexture(attrs);
++#endif
++            if (!scopedImport.finish()) {
++                qCWarning(KWIN_ANLAND) << "PanVK did not confirm GPU-uncached staging import";
++                texture.reset();
++            }
++        } else {
+ #ifdef ANLAND_KWIN_68
+-        std::shared_ptr<GLTexture> texture = m_backend->openglContext()->importDmaBufAsTexture(attrs);
++            texture = m_backend->openglContext()->importDmaBufAsTexture(attrs);
+ #else
+-        std::shared_ptr<GLTexture> texture = m_backend->importDmaBufAsTexture(attrs);
++            texture = m_backend->importDmaBufAsTexture(attrs);
+ #endif
++        }
+         if (!texture) {
+             qCWarning(KWIN_ANLAND) << "failed to import dmabuf" << i << "as texture";
+             releaseBuffers();
+@@ -251,12 +274,39 @@ std::optional<OutputLayerBeginFrameInfo> AnlandEglLayer::doBeginFrame()
+     }
+     m_currentIndex = index;
+ 
++    // In GPU staging mode the consumer returns a release SYNC_FD for the slot.
++    // Queue it on the GPU before drawing again; never block the compositor CPU.
++    if (!waitSlotFence()) {
++        return std::nullopt;
++    }
++
+     return OutputLayerBeginFrameInfo{
+         .renderTarget = RenderTarget(m_fbos[m_currentIndex].get()),
+         .repaint = m_accumDamage[m_currentIndex],
+     };
+ }
+ 
++bool AnlandEglLayer::waitSlotFence()
++{
++    if (!m_device || !anland_device_uses_gpu_staging(m_device)) {
++        return true;
++    }
++
++    const int fd = anland_device_take_slot_fence(m_device);
++    if (fd < 0) {
++        // -2 means no slot fence is pending; any other error is a lost session.
++        return fd == -2;
++    }
++
++    EGLNativeFence fence = EGLNativeFence::importFence(m_backend->eglDisplayObject(), FileDescriptor(fd));
++    if (!fence.isValid() || !fence.waitSync()) {
++        qCWarning(KWIN_ANLAND) << "failed to queue GPU wait for consumer release fence";
++        anland_device_force_fallback(m_device);
++        return false;
++    }
++    return true;
++}
++
+ int AnlandEglLayer::targetBufferIndex() const
+ {
+     if (!m_backend || m_bufCount == 0) {
+diff --git a/producers/kde/anland_backend/src/backends/anland/anland_egl_backend.h b/producers/kde/anland_backend/src/backends/anland/anland_egl_backend.h
+index 1c65777..0e0da59 100644
+--- a/producers/kde/anland_backend/src/backends/anland/anland_egl_backend.h
++++ b/producers/kde/anland_backend/src/backends/anland/anland_egl_backend.h
+@@ -128,6 +128,7 @@ public:
+ 
+ private:
+     void onOutputTransformChanged();
++    bool waitSlotFence();
+ 
+     AnlandEglBackend *const m_backend;
+     AnlandOutput *m_output;
+diff --git a/producers/kde/anland_backend/src/backends/anland/anland_gpu_staging.cpp b/producers/kde/anland_backend/src/backends/anland/anland_gpu_staging.cpp
+new file mode 100644
+index 0000000..1cbbdfd
+--- /dev/null
++++ b/producers/kde/anland_backend/src/backends/anland/anland_gpu_staging.cpp
+@@ -0,0 +1,95 @@
++/*
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++
++#include "anland_gpu_staging.h"
++
++#include <QByteArray>
++
++#include <dlfcn.h>
++
++namespace KWin
++{
++
++using ScopeFn = int (*)(int);
++
++AnlandGpuStagingImport::~AnlandGpuStagingImport()
++{
++    if (m_library) {
++        dlclose(m_library);
++    }
++}
++
++AnlandGpuStagingImport &AnlandGpuStagingImport::instance()
++{
++    static AnlandGpuStagingImport s_instance;
++    return s_instance;
++}
++
++void AnlandGpuStagingImport::refresh()
++{
++    if (m_scope) {
++        return;
++    }
++
++    const QByteArray path = qgetenv("ANLAND_PANVK_ICD");
++    if (path.isEmpty() || path.at(0) != '/') {
++        return;
++    }
++
++    void *library = dlopen(path.constData(), RTLD_NOLOAD | RTLD_NOW);
++    if (!library) {
++        return;
++    }
++
++    void *symbol = dlsym(library, "panvk_kbase_scoped_gpu_uncached_import");
++    if (!symbol) {
++        dlclose(library);
++        return;
++    }
++
++    m_library = library;
++    m_scope = reinterpret_cast<ScopeFn>(symbol);
++}
++
++bool AnlandGpuStagingImport::available() const
++{
++    return m_scope != nullptr;
++}
++
++AnlandGpuStagingImport::Scope AnlandGpuStagingImport::scope(int fd) const
++{
++    return Scope(m_scope, fd);
++}
++
++AnlandGpuStagingImport::Scope::Scope(int (*scope)(int), int fd)
++    : m_scope(scope)
++{
++    if (!m_scope || fd < 0) {
++        return;
++    }
++    m_active = m_scope(fd) >= 0;
++}
++
++AnlandGpuStagingImport::Scope::~Scope()
++{
++    if (m_active) {
++        m_scope(-1);
++    }
++}
++
++bool AnlandGpuStagingImport::Scope::active() const
++{
++    return m_active;
++}
++
++bool AnlandGpuStagingImport::Scope::finish()
++{
++    if (!m_active) {
++        return false;
++    }
++    m_active = false;
++    return m_scope(-1) == 1;
++}
++
++} // namespace KWin
+diff --git a/producers/kde/anland_backend/src/backends/anland/anland_gpu_staging.h b/producers/kde/anland_backend/src/backends/anland/anland_gpu_staging.h
+new file mode 100644
+index 0000000..f987c2a
+--- /dev/null
++++ b/producers/kde/anland_backend/src/backends/anland/anland_gpu_staging.h
+@@ -0,0 +1,52 @@
++/*
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++
++#pragma once
++
++namespace KWin
++{
++
++/*
++ * Bridge to the private PanVK hook used by niri for GPU-uncached staging
++ * imports. The ICD must already be loaded by Zink; RTLD_NOLOAD deliberately
++ * refuses to load a second copy.
++ */
++class AnlandGpuStagingImport
++{
++public:
++    static AnlandGpuStagingImport &instance();
++
++    void refresh();
++    bool available() const;
++
++    class Scope
++    {
++    public:
++        Scope(int (*scope)(int), int fd);
++        ~Scope();
++        Scope(const Scope &) = delete;
++        Scope &operator=(const Scope &) = delete;
++
++        bool active() const;
++        bool finish();
++
++    private:
++        int (*m_scope)(int) = nullptr;
++        bool m_active = false;
++    };
++
++    Scope scope(int fd) const;
++
++private:
++    AnlandGpuStagingImport() = default;
++    ~AnlandGpuStagingImport();
++
++    AnlandGpuStagingImport(const AnlandGpuStagingImport &) = delete;
++    AnlandGpuStagingImport &operator=(const AnlandGpuStagingImport &) = delete;
++
++    void *m_library = nullptr;
++    int (*m_scope)(int) = nullptr;
++};
++
++} // namespace KWin
