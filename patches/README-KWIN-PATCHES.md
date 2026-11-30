@@ -91,10 +91,24 @@ Combined `kwin.patch` digest from build `45646625561`:
 `.github/workflows/kwin-anland-gpu-staging-fedora44.yml` is copied from the Fedora 44 workflow above. It keeps every existing KWin patch step and adds `kwin-anland-gpu-staging.patch`.
 
 ```text
-kwin-anland-gpu-staging.patch sha256: 07beeb3ec2478c818326e8094b37675a69c4e770fa6b8bbcceae726e2eeea382
+kwin-anland-gpu-staging.patch sha256: 2e03dea591ed94d72cf8958f977e5f7ce66914aaced101b252176c26e3dc72bf
 ```
 
 The patch opts into Anland GPU staging only when the PanVK ICD already loaded by Zink exports `panvk_kbase_scoped_gpu_uncached_import`. It uses native EGL SYNC_FD export for render-done and GPU-side import/wait for the consumer release fence. It does not include the retired niri `fd = -1` no-force workaround.
+
+Diagnosis from `/home/ubuntu/fedora-builder/kwin1.log`:
+
+```text
+498 kwin_backend_anland: failed to queue GPU wait for consumer release fence
+display_producer: enter_fallback errno=11 ... gpu_staging=1 gpu_started=1 gpu_expect_slot=0 slot_fence=90
+frame commit dropped, reason 2
+```
+
+Two independent defects were fixed in this revision, plus one follow-on fallback-path fix:
+
+- Release-fence import used `EGL_SYNC_NATIVE_FENCE_ANDROID` (the sync type, 0x3144) as the attribute key; Mesa requires `EGL_SYNC_NATIVE_FENCE_FD_ANDROID` (0x3145), so `eglCreateSyncKHR()` always failed and forced fallback.
+- `AnlandOutput::onConsumerReady()` scheduled an unconditional repaint on every PRESENTED event. In the resulting damage-free cycle `renderLayers()` skipped `beginFrame()`, but `present()` still committed. The commit left `slot_fence >= 0` unconsumed and `trigger_refresh()` tore down the session. `present()` now commits only when the layer began a frame, damage-free cycles are not rescheduled, and a refused begin restores a full repaint for every rotation buffer so the collected damage is not lost.
+- A release-fence import failure used `anland_device_force_fallback()`, which is transport-only and does not invoke the backend's fallback callback. It now goes through `handleBufferImportFailure()` so the session is dropped and the reconnect timer starts.
 
 ### Retired or superseded patches
 

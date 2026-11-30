@@ -60,7 +60,7 @@ index 6a6e882..0daf60a 100644
      m_reconnectTimer->stop();
  
 diff --git a/producers/kde/anland_backend/src/backends/anland/anland_egl_backend.cpp b/producers/kde/anland_backend/src/backends/anland/anland_egl_backend.cpp
-index 5c844fb..83f7d2b 100644
+index 5c844fb..c7babf6 100644
 --- a/producers/kde/anland_backend/src/backends/anland/anland_egl_backend.cpp
 +++ b/producers/kde/anland_backend/src/backends/anland/anland_egl_backend.cpp
 @@ -6,6 +6,7 @@
@@ -71,7 +71,15 @@ index 5c844fb..83f7d2b 100644
  #include "anland_logging.h"
  #include "anland_output.h"
  
-@@ -172,12 +173,34 @@ bool AnlandEglLayer::importBuffers(int count)
+@@ -106,6 +107,7 @@ void AnlandEglLayer::releaseBuffers()
+ #endif
+     }
+     m_bufCount = 0;
++    m_frameBegun = false;
+ }
+ 
+ bool AnlandEglLayer::importBuffers(int count)
+@@ -172,12 +174,34 @@ bool AnlandEglLayer::importBuffers(int count)
  
          // EglBackend::importDmaBufAsTexture() builds the EGLImage and wraps it in
          // a GLTexture in one step (the 5.27-era manual EGLImageKHR +
@@ -88,16 +96,6 @@ index 5c844fb..83f7d2b 100644
 +                releaseBuffers();
 +                return false;
 +            }
-+#ifdef ANLAND_KWIN_68
-+            texture = m_backend->openglContext()->importDmaBufAsTexture(attrs);
-+#else
-+            texture = m_backend->importDmaBufAsTexture(attrs);
-+#endif
-+            if (!scopedImport.finish()) {
-+                qCWarning(KWIN_ANLAND) << "PanVK did not confirm GPU-uncached staging import";
-+                texture.reset();
-+            }
-+        } else {
  #ifdef ANLAND_KWIN_68
 -        std::shared_ptr<GLTexture> texture = m_backend->openglContext()->importDmaBufAsTexture(attrs);
 +            texture = m_backend->openglContext()->importDmaBufAsTexture(attrs);
@@ -105,20 +103,58 @@ index 5c844fb..83f7d2b 100644
 -        std::shared_ptr<GLTexture> texture = m_backend->importDmaBufAsTexture(attrs);
 +            texture = m_backend->importDmaBufAsTexture(attrs);
  #endif
++            if (!scopedImport.finish()) {
++                qCWarning(KWIN_ANLAND) << "PanVK did not confirm GPU-uncached staging import";
++                texture.reset();
++            }
++        } else {
++#ifdef ANLAND_KWIN_68
++            texture = m_backend->openglContext()->importDmaBufAsTexture(attrs);
++#else
++            texture = m_backend->importDmaBufAsTexture(attrs);
++#endif
 +        }
          if (!texture) {
              qCWarning(KWIN_ANLAND) << "failed to import dmabuf" << i << "as texture";
              releaseBuffers();
-@@ -251,12 +274,44 @@ std::optional<OutputLayerBeginFrameInfo> AnlandEglLayer::doBeginFrame()
+@@ -231,6 +255,8 @@ std::optional<OutputLayerBeginFrameInfo> AnlandEglLayer::doBeginFrame()
+     m_backend->makeCurrent();
+ #endif
+ 
++    m_frameBegun = false;
++
+     // Buffer import/release is driven by the backend state machine (importBuffers()
+     // on reconnect, releaseBuffers() on fallback), not here. With nothing imported
+     // there is no dmabuf to render into.
+@@ -246,17 +272,66 @@ std::optional<OutputLayerBeginFrameInfo> AnlandEglLayer::doBeginFrame()
+     const int index = targetBufferIndex();
+     if (index < 0) {
+         // No usable target for this session yet: starting a frame would render
+-        // into a buffer the consumer did not ask for.
++        // into a buffer the consumer did not ask for. KWin has already consumed
++        // this cycle's scene damage, so owe a full repaint until a target is
++        // published again.
++        for (int i = 0; i < m_bufCount; i++) {
++            m_accumDamage[i] = ANLAND_FULL_REPAINT;
++        }
+         return std::nullopt;
      }
      m_currentIndex = index;
  
 +    // In GPU staging mode the consumer returns a release SYNC_FD for the slot.
 +    // Queue it on the GPU before drawing again; never block the compositor CPU.
 +    if (!waitSlotFence()) {
++        // KWin has already collected and reset the scene damage for this cycle.
++        // The frame will not be submitted, so make every rotation buffer owe a
++        // full repaint; otherwise the skipped damage stays stale until some
++        // unrelated update happens to cover it.
++        for (int i = 0; i < m_bufCount; i++) {
++            m_accumDamage[i] = ANLAND_FULL_REPAINT;
++        }
 +        return std::nullopt;
 +    }
 +
++    m_frameBegun = true;
      return OutputLayerBeginFrameInfo{
          .renderTarget = RenderTarget(m_fbos[m_currentIndex].get()),
          .repaint = m_accumDamage[m_currentIndex],
@@ -145,7 +181,11 @@ index 5c844fb..83f7d2b 100644
 +
 +    if (!waitNativeFence(m_backend->eglDisplayObject(), fd)) {
 +        qCWarning(KWIN_ANLAND) << "failed to queue GPU wait for consumer release fence";
-+        anland_device_force_fallback(m_device);
++        // Anland's force_fallback() is transport-only: it does not invoke the
++        // fallback callback, so the backend would keep scheduling frames against
++        // a dead session. handleBufferImportFailure() drops the session and runs
++        // the backend's full fallback/reconnect path.
++        m_backend->backend()->handleBufferImportFailure();
 +        return false;
 +    }
 +    return true;
@@ -154,11 +194,40 @@ index 5c844fb..83f7d2b 100644
  int AnlandEglLayer::targetBufferIndex() const
  {
      if (!m_backend || m_bufCount == 0) {
+@@ -362,6 +437,13 @@ int AnlandEglLayer::takePendingFence()
+     return fd;
+ }
+ 
++bool AnlandEglLayer::takeFrameBegun()
++{
++    const bool begun = m_frameBegun;
++    m_frameBegun = false;
++    return begun;
++}
++
+ #ifndef ANLAND_KWIN_68
+ DrmDevice *AnlandEglLayer::scanoutDevice() const
+ {
 diff --git a/producers/kde/anland_backend/src/backends/anland/anland_egl_backend.h b/producers/kde/anland_backend/src/backends/anland/anland_egl_backend.h
-index 1c65777..0e0da59 100644
+index 1c65777..575cb38 100644
 --- a/producers/kde/anland_backend/src/backends/anland/anland_egl_backend.h
 +++ b/producers/kde/anland_backend/src/backends/anland/anland_egl_backend.h
-@@ -128,6 +128,7 @@ public:
+@@ -98,6 +98,14 @@ public:
+     void setPendingFence(int fd);
+     int takePendingFence();
+ 
++    /**
++     * True when beginFrame() produced a render target since the last call.
++     * present() must not submit a commit when this is false: the compositor
++     * calls present() for damage-free cycles too, and such a commit would not
++     * consume the consumer's slot release fence.
++     */
++    bool takeFrameBegun();
++
+     /** Update the transport handle after the backend rebuilds its session. */
+     void setDevice(anland_device *device)
+     {
+@@ -128,6 +136,7 @@ public:
  
  private:
      void onOutputTransformChanged();
@@ -166,12 +235,22 @@ index 1c65777..0e0da59 100644
  
      AnlandEglBackend *const m_backend;
      AnlandOutput *m_output;
+@@ -140,6 +149,9 @@ private:
+     /* Render fence for the frame being composed, or -1. Created in doEndFrame(),
+      * consumed by the backend's commit when it presents. */
+     int m_pendingFence = -1;
++    /* Set by beginFrame() after it accepted the target and the slot release
++     * fence; consumed by present() to decide whether there is a commit. */
++    bool m_frameBegun = false;
+     std::array<std::shared_ptr<GLTexture>, ANLAND_DEVICE_MAX_BUFS> m_textures;
+     std::array<std::unique_ptr<GLFramebuffer>, ANLAND_DEVICE_MAX_BUFS> m_fbos;
+     /* Per-buffer accumulated damage: each buffer must remember everything that
 diff --git a/producers/kde/anland_backend/src/backends/anland/anland_gpu_staging.cpp b/producers/kde/anland_backend/src/backends/anland/anland_gpu_staging.cpp
 new file mode 100644
-index 0000000..a8436e6
+index 0000000..7dcfedc
 --- /dev/null
 +++ b/producers/kde/anland_backend/src/backends/anland/anland_gpu_staging.cpp
-@@ -0,0 +1,126 @@
+@@ -0,0 +1,127 @@
 +/*
 +    SPDX-License-Identifier: GPL-2.0-or-later
 +*/
@@ -188,6 +267,7 @@ index 0000000..a8436e6
 +
 +#ifndef EGL_ANDROID_native_fence_sync
 +#define EGL_SYNC_NATIVE_FENCE_ANDROID 0x3144
++#define EGL_SYNC_NATIVE_FENCE_FD_ANDROID 0x3145
 +#endif
 +
 +namespace KWin
@@ -203,7 +283,7 @@ index 0000000..a8436e6
 +
 +    FileDescriptor owned(fd);
 +    const EGLint attributes[] = {
-+        EGL_SYNC_NATIVE_FENCE_ANDROID, owned.get(),
++        EGL_SYNC_NATIVE_FENCE_FD_ANDROID, owned.get(),
 +        EGL_NONE,
 +    };
 +    EGLSyncKHR sync = eglCreateSyncKHR(display->handle(), EGL_SYNC_NATIVE_FENCE_ANDROID, attributes);
@@ -365,3 +445,96 @@ index 0000000..5976c84
 +};
 +
 +} // namespace KWin
+diff --git a/producers/kde/anland_backend/src/backends/anland/anland_output.cpp b/producers/kde/anland_backend/src/backends/anland/anland_output.cpp
+index 09328bb..e30bd0b 100644
+--- a/producers/kde/anland_backend/src/backends/anland/anland_output.cpp
++++ b/producers/kde/anland_backend/src/backends/anland/anland_output.cpp
+@@ -15,6 +15,7 @@
+ #include "core/renderloop.h"
+ 
+ #include <chrono>
++#include <unistd.h>
+ 
+ namespace KWin
+ {
+@@ -74,21 +75,40 @@ bool AnlandOutput::present(const QList<OutputLayer *> &layersToUpdate, const std
+ void AnlandOutput::present(const std::shared_ptr<OutputFrame> &frame)
+ {
+ #endif
++    // KWin calls present() for every compositing cycle, including cycles where
++    // nothing needed repainting. In GPU staging mode only a frame that actually
++    // rendered into the selected slot may be committed: a commit without that
++    // render does not consume the consumer's slot release fence, and the producer
++    // rejects it (trigger_refresh: slot_fence >= 0), tearing the session down.
++    // The legacy EGL CPU-upload path keeps its existing always-commit behaviour.
++    const bool frameBegun = m_eglLayer && m_eglLayer->takeFrameBegun();
++    const bool staging = m_backend->device() && anland_device_uses_gpu_staging(m_backend->device());
++    const bool rendered = !staging || frameBegun;
++
+     // The scene has already been rendered into the daemon's dmabuf by the layer
+     // (AnlandEglLayer::doEndFrame). Hand it to the consumer now.
+     m_frame = frame;
+ #ifndef ANLAND_KWIN_66
+-    Q_EMIT outputChange(frame->damage());
++    if (rendered) {
++        Q_EMIT outputChange(frame->damage());
++    }
+ #endif
+ 
+     // The layer created a fence for the GPU work it just submitted; it belongs to
+-    // this frame's commit, so collect it before the backend submits.
++    // this frame's commit, so collect it before the backend submits. If this
++    // cycle did not render, any stale fence is ours to close.
+     int fence = -1;
+     if (m_eglLayer) {
+         fence = m_eglLayer->takePendingFence();
+     }
+ 
+-    const bool handedToConsumer = m_backend->presentFrame(fence);
++    bool handedToConsumer = false;
++    if (rendered) {
++        handedToConsumer = m_backend->presentFrame(fence);
++    } else if (fence >= 0) {
++        close(fence);
++    }
++
+     if (handedToConsumer) {
+         // The frame is now SUBMITTED, not presented. It completes when the scene
+         // reports PRESENTED (see onFramePresented()).
+@@ -99,7 +119,17 @@ void AnlandOutput::present(const std::shared_ptr<OutputFrame> &frame)
+         // fabricate VSync feedback for a frame the consumer never received.
+         m_awaitingPresent = false;
+         m_frame.reset();
+-        m_renderLoop->scheduleRepaint();
++        if (rendered) {
++            // The backend refused a rendered frame; retry on the next cycle.
++            // A damage-free cycle must not reschedule itself.
++            m_renderLoop->scheduleRepaint();
++        } else {
++            static bool s_loggedSkippedPresent = false;
++            if (!s_loggedSkippedPresent) {
++                qCInfo(KWIN_ANLAND) << "skipping present without a begun frame; no staging commit";
++                s_loggedSkippedPresent = true;
++            }
++        }
+     }
+ #ifdef ANLAND_KWIN_68
+     return {};
+@@ -179,9 +209,14 @@ void AnlandOutput::onConsumerReady()
+         m_awaitingPresent = false;
+         completeFrame();
+     }
+-    // Render the next frame in lockstep with the consumer, exactly as the 5.27
+-    // backend did: the consumer's buffer-ready drives scheduleRepaint().
+-    m_renderLoop->scheduleRepaint();
++    // GPU staging is damage-driven here: the next scene update (or the buffer
++    // catch-up scheduled when the consumer publishes a different target) wakes
++    // the render loop. An unconditional repaint would produce damage-free cycles,
++    // which must not commit to the staging slot. The legacy EGL CPU-upload path
++    // still runs in lockstep with buffer-ready, as before.
++    if (!m_backend->device() || !anland_device_uses_gpu_staging(m_backend->device())) {
++        m_renderLoop->scheduleRepaint();
++    }
+ }
+ 
+ void AnlandOutput::onFramePresented()
