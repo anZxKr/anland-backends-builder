@@ -91,7 +91,7 @@ Combined `kwin.patch` digest from build `45646625561`:
 `.github/workflows/kwin-anland-gpu-staging-fedora44.yml` is copied from the Fedora 44 workflow above. It keeps every existing KWin patch step and adds `kwin-anland-gpu-staging.patch`.
 
 ```text
-kwin-anland-gpu-staging.patch sha256: 2e03dea591ed94d72cf8958f977e5f7ce66914aaced101b252176c26e3dc72bf
+kwin-anland-gpu-staging.patch sha256: 41565453b177b7d2425043c9cf9a2dbc0fbd5370080ef6999a6193b87430565e
 ```
 
 The patch opts into Anland GPU staging only when the PanVK ICD already loaded by Zink exports `panvk_kbase_scoped_gpu_uncached_import`. It uses native EGL SYNC_FD export for render-done and GPU-side import/wait for the consumer release fence. It does not include the retired niri `fd = -1` no-force workaround.
