@@ -1,20 +1,9 @@
-name: 'Build Anland desktop - Fedora 45 aarch64'
+name: 'Build denial-anland - Fedora 45 aarch64'
 
 on:
   workflow_dispatch:
-    inputs:
-      target:
-        description: 'WM/compositor to build'
-        required: true
-        default: 'hyprland-gpu-staging'
-        type: choice
-        options:
-          - hyprland
-          - hyprland-gpu-staging
-          - denial-wm
 
 env:
-  TARGET: ${{ github.event.inputs.target || 'hyprland-gpu-staging' }}
   ROOTFS_URL: 'https://images.linuxcontainers.org/images/fedora/45/arm64/default/20261117_20%3A33/rootfs.tar.xz'
   ROOTFS_SHA: 'dd394806e0a7d933feca226293a9a621ea99ef5d5dca1ecb1a6229b178b76ac8'
 
@@ -33,56 +22,7 @@ jobs:
         with:
           path: builder
 
-      - name: Prepare hyprland recipe
-        if: env.TARGET == 'hyprland' || env.TARGET == 'hyprland-gpu-staging'
-        run: |
-          PATCH="$GITHUB_WORKSPACE/builder/patches/hyprland-live-target.patch"
-          git -C anland apply --check "$PATCH"
-          git -C anland apply "$PATCH"
-          if [[ "${TARGET}" == "hyprland-gpu-staging" ]]; then
-            STAGING_PATCH="$GITHUB_WORKSPACE/builder/patches/hyprland-anland-gpu-staging.patch"
-            git -C anland apply --check "$STAGING_PATCH"
-            git -C anland apply "$STAGING_PATCH"
-            sha256sum "$STAGING_PATCH"
-          fi
-          cd anland/producers/hyprland
-          cp -a Fedora44_v5 Fedora45_v5
-          cp -L Fedora45_v5/sources.json Fedora45_v5/sources.json.new
-          mv Fedora45_v5/sources.json.new Fedora45_v5/sources.json
-          python3 - <<'PY'
-          from pathlib import Path
-          import hashlib, json
-
-          recipe = Path('Fedora45_v5')
-
-          hp = recipe / 'hyprland.patch'
-          lines = hp.read_text().splitlines(keepends=True)
-          assert lines[8].startswith('-pkg_search_module(LUA')
-          assert lines[9].startswith('+pkg_search_module(LUA') and 'lua54' in lines[9]
-          del lines[2:13]
-          hp.write_text(''.join(lines))
-
-          gp = recipe / 'hyprgrass.patch'
-          lines = gp.read_text().splitlines(keepends=True)
-          assert lines[6].strip() == "-dependency('lua')" or lines[6].strip() == "-  dependency('lua')"
-          assert lines[7].strip().startswith("+dependency('lua', version") or lines[7].strip().startswith("+  dependency('lua', version")
-          del lines[0:11]
-          gp.write_text(''.join(lines))
-
-          sp = recipe / 'sources.json'
-          data = json.loads(sp.read_text())
-          for name in ('hyprland', 'hyprgrass'):
-              f = recipe / (name + '.patch')
-              data['patches'][name + '.patch'] = hashlib.sha256(f.read_bytes()).hexdigest()
-          sp.write_text(json.dumps(data, indent=2) + '\n')
-          print('Lua 5.5 restored; patch checksums refreshed')
-          PY
-          sed -i "s/44/45/g" Fedora45_v5/build.sh
-          sed -i "s|fedora_run rpm -K |fedora_run rpm -K --nosignature |" Fedora45_v5/build.sh
-          grep -nE "rpm -K|VERSION_ID|lua5[45]" Fedora45_v5/build.sh Fedora45_v5/hyprland.patch Fedora45_v5/hyprgrass.patch | head -10 || true
-
       - name: Prepare denial-wm recipe
-        if: env.TARGET == 'denial-wm'
         run: |
           set -euo pipefail
           cd anland/producers/denial
@@ -174,9 +114,9 @@ jobs:
           path: |
             .cache/dnf
             .cache/anland-build
-          key: fedora45-${{ env.TARGET }}-${{ hashFiles('anland/producers/**', 'anland/common/**', 'anland/libdisplay_producer/**', 'builder/patches/**') }}
+          key: fedora45-denial-wm-${{ hashFiles('anland/producers/denial/**', 'anland/common/**', 'anland/libdisplay_producer/**', 'builder/patches/denial-*.patch') }}
           restore-keys: |
-            fedora45-${{ env.TARGET }}-
+            fedora45-denial-wm-
 
       - name: Prepare cache directories
         run: mkdir -p .cache/dnf .cache/anland-build
@@ -194,7 +134,6 @@ jobs:
             -v "$PWD/.cache/dnf":/var/cache/dnf:z \
             -v "$PWD/.cache/anland-build":/home/builder/.cache:z \
             -w /work \
-            -e TARGET="$TARGET" \
             fedora45-lxc \
             bash -lc '
               set -e
@@ -208,40 +147,26 @@ jobs:
               chown -R builder:builder /home/builder/.local /home/builder/.config /home/builder/.cache
               printf "%s\n" "#!/bin/bash" "args=()" "for a in \"\$@\"; do" "  [[ \$a == --source ]] && a=--srpm" "  args+=(\"\$a\")" "done" "exec /usr/bin/dnf \"\${args[@]}\"" > /usr/local/bin/dnf
               chmod 755 /usr/local/bin/dnf
-              if [[ "$TARGET" == "denial-wm" ]]; then
-                DIR=/work/producers/denial/Fedora45_v5
-              else
-                DIR=/work/producers/hyprland/Fedora45_v5
-              fi
+              DIR=/work/producers/denial/Fedora45_v5
               chown -R builder:builder "$DIR"
               su - builder -c "
                 export HOME=/home/builder
                 export XDG_CACHE_HOME=/home/builder/.cache
                 export XDG_STATE_HOME=/home/builder/.cache/state
                 cd $DIR
-                if [[ \"$TARGET\" == \"hyprland\" ]]; then
-                  ANLAND_STAGE=check bash build.sh
-                elif [[ \"$TARGET\" == \"denial-wm\" ]]; then
-                  ANLAND_STAGE=check ANLAND_WITH_DE=0 ANLAND_WITH_DEPS=1 bash build.sh
-                fi
-                if [[ \"$TARGET\" == \"denial-wm\" ]]; then
-                  ANLAND_STAGE=build ANLAND_WITH_DE=0 ANLAND_WITH_DEPS=1 ANLAND_INSTALL=0 JOBS=4 bash build.sh
-                else
-                  ANLAND_STAGE=build ANLAND_WITH_DEPS=1 JOBS=4 bash build.sh
-                fi
+                ANLAND_STAGE=check ANLAND_WITH_DE=0 ANLAND_WITH_DEPS=1 bash build.sh
+                ANLAND_STAGE=build ANLAND_WITH_DE=0 ANLAND_WITH_DEPS=1 ANLAND_INSTALL=0 JOBS=4 bash build.sh
               "
-              if [[ "$TARGET" == "denial-wm" ]]; then
-                list=/home/builder/.cache/denial-anland-fedora45/packages.list
-                if grep -Eq "^(denial-desktop|xorg-x11-server-Xwayland)-" "$list"; then
-                  echo "denial-wm produced desktop or Xwayland packages" >&2
-                  exit 1
-                fi
-                grep -Eq "^denial-[0-9]" "$list" || {
-                  echo "denial-wm did not produce the WM RPM" >&2
-                  exit 1
-                }
-                cat "$list"
+              list=/home/builder/.cache/denial-anland-fedora45/packages.list
+              if grep -Eq "^(denial-desktop|xorg-x11-server-Xwayland)-" "$list"; then
+                echo "denial-wm produced desktop or Xwayland packages" >&2
+                exit 1
               fi
+              grep -Eq "^denial-[0-9]" "$list" || {
+                echo "denial-wm did not produce the WM RPM" >&2
+                exit 1
+              }
+              cat "$list"
             '
 
       - name: Fix cache ownership
@@ -256,9 +181,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ env.TARGET }}-fedora45
-          path: |
-            anland/producers/hyprland/Fedora45_v5/artifacts/
-            anland/producers/denial/Fedora45_v5/artifacts/
+          name: denial-wm-fedora45
+          path: anland/producers/denial/Fedora45_v5/artifacts/
           if-no-files-found: ignore
           retention-days: 7

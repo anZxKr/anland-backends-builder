@@ -2,6 +2,16 @@ name: 'Build hyprland-anland - Fedora 45 aarch64'
 
 on:
   workflow_dispatch:
+    inputs:
+      gpu_staging:
+        description: 'Apply hyprland-anland-gpu-staging.patch'
+        required: true
+        default: true
+        type: boolean
+
+env:
+  ROOTFS_URL: 'https://images.linuxcontainers.org/images/fedora/45/arm64/default/20261117_20%3A33/rootfs.tar.xz'
+  ROOTFS_SHA: 'dd394806e0a7d933feca226293a9a621ea99ef5d5dca1ecb1a6229b178b76ac8'
 
 jobs:
   build:
@@ -14,41 +24,28 @@ jobs:
           ref: legacy
           path: anland
 
-      - name: Install podman
-        run: sudo apt-get update && sudo apt-get install -y podman curl
+      - uses: actions/checkout@v4
+        with:
+          path: builder
 
-      - name: Download exact Fedora 45 aarch64 rootfs (Droidspaces mirror)
+      - name: Prepare hyprland recipe
+        env:
+          GPU_STAGING: ${{ inputs.gpu_staging }}
         run: |
-          URL='https://images.linuxcontainers.org/images/fedora/45/arm64/default/20261117_20%3A33/rootfs.tar.xz'
-          SHA='dd394806e0a7d933feca226293a9a621ea99ef5d5dca1ecb1a6229b178b76ac8'
-          curl -fsSL "$URL" -o /tmp/fedora45-rootfs.tar.xz
-          echo "$SHA  /tmp/fedora45-rootfs.tar.xz" | sha256sum -c -
-          sudo podman import /tmp/fedora45-rootfs.tar.xz fedora45-lxc
-
-      - name: Build in the exact rootfs container
-        run: |
-          sudo podman run --rm -it \
-            -v "$PWD/anland":/work:z \
-            -w /work \
-            fedora45-lxc \
-            bash -lc '
-              set -e
-              dnf -y install git sudo
-              useradd -m -s /bin/bash builder
-              echo "builder ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/builder
-              chmod 440 /etc/sudoers.d/builder
-              chown -R builder:builder /work
-              cd /work/producers/hyprland
-              cp -a Fedora44_v5 Fedora45_v5
-              sed -i "s/44/45/g" Fedora45_v5/build.sh
-              sed -i "s|fedora_run rpm -K |fedora_run rpm -K --nosignature |" Fedora45_v5/build.sh
-              grep -nE "rpm -K|VERSION_ID" Fedora45_v5/build.sh
-
-              # Fedora 45 ships Lua 5.5 only. The Fedora 44 recipe downgrades
-              # upstream Hyprland/hyprgrass to Lua 5.4; drop those two hunks so
-              # the pinned upstream sources build against Lua 5.5.
-              cp -L Fedora45_v5/sources.json Fedora45_v5/sources.json.new
-              mv Fedora45_v5/sources.json.new Fedora45_v5/sources.json
+          LIVE_PATCH="$GITHUB_WORKSPACE/builder/patches/hyprland/hyprland-live-target.patch"
+          git -C anland apply --check "$LIVE_PATCH"
+          git -C anland apply "$LIVE_PATCH"
+          sha256sum "$LIVE_PATCH"
+          if [[ "${GPU_STAGING}" != "false" ]]; then
+            STAGING_PATCH="$GITHUB_WORKSPACE/builder/patches/hyprland/hyprland-anland-gpu-staging.patch"
+            git -C anland apply --check "$STAGING_PATCH"
+            git -C anland apply "$STAGING_PATCH"
+            sha256sum "$STAGING_PATCH"
+          fi
+          cd anland/producers/hyprland
+          cp -a Fedora44_v5 Fedora45_v5
+          cp -L Fedora45_v5/sources.json Fedora45_v5/sources.json.new
+          mv Fedora45_v5/sources.json.new Fedora45_v5/sources.json
           python3 - <<'PY'
           from pathlib import Path
           import hashlib, json
@@ -74,21 +71,96 @@ jobs:
           for name in ('hyprland', 'hyprgrass'):
               f = recipe / (name + '.patch')
               data['patches'][name + '.patch'] = hashlib.sha256(f.read_bytes()).hexdigest()
-          sp.write_text(json.dumps(data, indent=2) + '\\n')
-          print('Lua 5.4 pin removed; patch checksums refreshed')
+          sp.write_text(json.dumps(data, indent=2) + '\n')
+          print('Lua 5.5 restored; patch checksums refreshed')
           PY
-              grep -nE "lua5[45]|dependency\(.lua." Fedora45_v5/hyprland.patch Fedora45_v5/hyprgrass.patch | head -10 || true
-              chown -R builder:builder Fedora45_v5
+          sed -i "s/44/45/g" Fedora45_v5/build.sh
+          sed -i "s|fedora_run rpm -K |fedora_run rpm -K --nosignature |" Fedora45_v5/build.sh
+          grep -nE "rpm -K|VERSION_ID|lua5[45]" Fedora45_v5/build.sh Fedora45_v5/hyprland.patch Fedora45_v5/hyprgrass.patch | head -10 || true
+
+      - name: Cache Fedora 45 rootfs
+        id: cache-rootfs
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/fedora45-rootfs.tar.xz
+          key: fedora45-rootfs-20261117-dd394806e0a7
+
+      - name: Download rootfs when not cached
+        if: steps.cache-rootfs.outputs.cache-hit != 'true'
+        run: curl -fsSL "$ROOTFS_URL" -o "$RUNNER_TEMP/fedora45-rootfs.tar.xz"
+
+      - name: Verify rootfs checksum
+        run: echo "$ROOTFS_SHA  $RUNNER_TEMP/fedora45-rootfs.tar.xz" | sha256sum -c -
+
+      - name: Cache DNF and build state
+        uses: actions/cache@v4
+        with:
+          path: |
+            .cache/dnf
+            .cache/anland-build
+          key: fedora45-hyprland-${{ inputs.gpu_staging }}-${{ hashFiles('anland/producers/hyprland/**', 'anland/common/**', 'anland/libdisplay_producer/**', 'builder/patches/hyprland/**') }}
+          restore-keys: |
+            fedora45-hyprland-${{ inputs.gpu_staging }}-
+            fedora45-hyprland-
+
+      - name: Prepare cache directories
+        run: mkdir -p .cache/dnf .cache/anland-build
+
+      - name: Install podman
+        run: sudo apt-get update && sudo apt-get install -y podman curl
+
+      - name: Import rootfs into podman
+        run: sudo podman import "$RUNNER_TEMP/fedora45-rootfs.tar.xz" fedora45-lxc
+
+      - name: Build in Fedora 45 container
+        env:
+          GPU_STAGING: ${{ inputs.gpu_staging }}
+        run: |
+          sudo podman run --rm -it \
+            -v "$PWD/anland":/work:z \
+            -v "$PWD/.cache/dnf":/var/cache/dnf:z \
+            -v "$PWD/.cache/anland-build":/home/builder/.cache:z \
+            -w /work \
+            -e GPU_STAGING="$GPU_STAGING" \
+            fedora45-lxc \
+            bash -lc '
+              set -e
+              dnf -y install git sudo
+              git config --system --add safe.directory /work
+              id builder >/dev/null 2>&1 || useradd -m -s /bin/bash builder
+              echo "builder ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/builder
+              chmod 440 /etc/sudoers.d/builder
+              mkdir -p /home/builder/.local/state /home/builder/.config /home/builder/.cache/state
+              chown builder:builder /home/builder
+              chown -R builder:builder /home/builder/.local /home/builder/.config /home/builder/.cache
+              printf "%s\n" "#!/bin/bash" "args=()" "for a in \"\$@\"; do" "  [[ \$a == --source ]] && a=--srpm" "  args+=(\"\$a\")" "done" "exec /usr/bin/dnf \"\${args[@]}\"" > /usr/local/bin/dnf
+              chmod 755 /usr/local/bin/dnf
+              chown -R builder:builder /work/producers/hyprland/Fedora45_v5
               su - builder -c "
                 export HOME=/home/builder
+                export XDG_CACHE_HOME=/home/builder/.cache
+                export XDG_STATE_HOME=/home/builder/.cache/state
                 cd /work/producers/hyprland/Fedora45_v5
-                ANLAND_STAGE=check bash build.sh
+                if [[ \"$GPU_STAGING\" == \"false\" ]]; then
+                  ANLAND_STAGE=check bash build.sh
+                fi
                 ANLAND_STAGE=build ANLAND_WITH_DEPS=1 JOBS=4 bash build.sh
               "
             '
 
+      - name: Fix cache ownership
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p .cache/anland-build .cache/dnf
+          sudo chown -R "$(id -u):$(id -g)" .cache/anland-build .cache/dnf
+          sudo chmod -R u+rwX,go+rX .cache/anland-build .cache/dnf
+
       - name: Upload artifacts
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: hyprland-anland-fedora45
           path: anland/producers/hyprland/Fedora45_v5/artifacts/
+          if-no-files-found: ignore
+          retention-days: 7

@@ -1,26 +1,31 @@
 diff --git a/producers/hyprland/Fedora44_v5/hyprland.patch b/producers/hyprland/Fedora44_v5/hyprland.patch
-index c6d4e88..1f9516d 100644
+index c6d4e88..9236762 100644
 --- a/producers/hyprland/Fedora44_v5/hyprland.patch
 +++ b/producers/hyprland/Fedora44_v5/hyprland.patch
-@@ -737,8 +737,15 @@ Subject: Anland v5 hyprland native integration (Debian 13)
+@@ -737,8 +737,19 @@ Subject: Anland v5 hyprland native integration (Debian 13)
   #include "Renderer.hpp"
   #include "../Compositor.hpp"
   #include "../helpers/math/Math.hpp"
 -@@ -1721,6 +1722,8 @@ bool IHyprRenderer::beginRender(PHLMONIT
-+@@ -1721,6 +1722,15 @@ bool IHyprRenderer::beginRender(PHLMONIT
-  
-++    Anland::CStagingFrame staging{pMonitor->m_output, m_currentBuffer};
+- 
++@@ -1721,6 +1722,19 @@ bool IHyprRenderer::beginRender(PHLMONIT
++ 
+++    Anland::CStagingFrame staging{pMonitor->m_output, m_currentBuffer, m_renderMode == RENDER_MODE_NORMAL};
 ++    if (!staging) {
-++        Log::logger->log(Log::ERR, "anland: staging frame not ready for output {}, skipping", pMonitor->m_name);
-++        if (m_renderMode == RENDER_MODE_NORMAL)
-++            Anland::renderImportFailed(pMonitor->m_output, m_currentBuffer);
+++        if (staging.failed()) {
+++            Log::logger->log(Log::ERR, "anland: staging frame preparation failed for output {}", pMonitor->m_name);
+++            if (m_renderMode == RENDER_MODE_NORMAL)
+++                Anland::renderImportFailed(pMonitor->m_output, m_currentBuffer);
+++        } else {
+++            Log::logger->log(Log::DEBUG, "anland: staging slot busy for output {}, skipping", pMonitor->m_name);
+++        }
 ++        return false;
 ++    }
       if (!initRenderBuffer(m_currentBuffer, pMonitor->m_output->state->state().drmFormat)) {
           Log::logger->log(Log::ERR, "failed to start a render pass for output {}, no RBO could be obtained", pMonitor->m_name);
  +        if (m_renderMode == RENDER_MODE_NORMAL)
 diff --git a/producers/hyprland/Fedora44_v5/sources.json b/producers/hyprland/Fedora44_v5/sources.json
-index 0621d95..f350b92 100644
+index 0621d95..1bb6f6f 100644
 --- a/producers/hyprland/Fedora44_v5/sources.json
 +++ b/producers/hyprland/Fedora44_v5/sources.json
 @@ -3,24 +3,54 @@
@@ -87,7 +92,7 @@ index 0621d95..f350b92 100644
    "patches": {
      "aquamarine.patch": "da8f1577eb2a8d3907119b61b1c45104a6fe04f0297a82f2dec120071207df01",
 -    "hyprland.patch": "d4a72c60cac991ae42b7f8949db89923c5566761d02fa46de84b58ed49ec610a",
-+    "hyprland.patch": "69e88c52114b4eeb83e2e7983cb9894a4d04204b2fb5b543caa9f85bca0f51d6",
++    "hyprland.patch": "72d65f61a096c4f60659e31770a683aa59e99b12f9a84b3c917872462e511008",
      "hyprgrass.patch": "b9c076e74a158c8cd05f5636e428297556e5b8d4d64a2068479729c2b277c8d6"
    }
  }
@@ -107,16 +112,17 @@ index c541265..6be36ac 100644
  export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
  die() { printf 'hyprland-anland: %s\n' "$*" >&2; exit 1; }
 diff --git a/producers/hyprland/anland_backend/aquamarine/include/aquamarine/backend/AnlandBackend.hpp b/producers/hyprland/anland_backend/aquamarine/include/aquamarine/backend/AnlandBackend.hpp
-index d46a219..57e83d6 100644
+index d46a219..08f2eb1 100644
 --- a/producers/hyprland/anland_backend/aquamarine/include/aquamarine/backend/AnlandBackend.hpp
 +++ b/producers/hyprland/anland_backend/aquamarine/include/aquamarine/backend/AnlandBackend.hpp
-@@ -54,6 +54,21 @@ namespace Aquamarine {
+@@ -54,6 +54,22 @@ namespace Aquamarine {
          // Called on AQ's dispatch thread. Ignore failures belonging to old images.
          // Transport teardown is deferred to service(), never reentered from rendering.
          bool notifyRenderImportFailure(Hyprutils::Memory::CSharedPointer<IBuffer> buffer);
 +        // GPU-staging preparation failed before a buffer was imported. Fail the
 +        // session without needing a CAnlandBuffer (not visible to the WM side).
 +        void notifyStagingFailure();
++        void noteStagingBusy();
 +        anland_de_backend* stagingBackend() const { return m_public; }
 +        uint64_t stagingGeneration() const { return m_generation; }
 +        bool gpuStagingActive() const;
@@ -134,10 +140,10 @@ index d46a219..57e83d6 100644
          void (*onTextFromConsumer)(const char*, size_t, void*) = nullptr;
 diff --git a/producers/hyprland/anland_backend/aquamarine/include/aquamarine/backend/AnlandGpuStaging.hpp b/producers/hyprland/anland_backend/aquamarine/include/aquamarine/backend/AnlandGpuStaging.hpp
 new file mode 100644
-index 0000000..ca6ea9f
+index 0000000..48a9ff0
 --- /dev/null
 +++ b/producers/hyprland/anland_backend/aquamarine/include/aquamarine/backend/AnlandGpuStaging.hpp
-@@ -0,0 +1,153 @@
+@@ -0,0 +1,160 @@
 +/*
 +    SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -156,6 +162,7 @@ index 0000000..ca6ea9f
 +
 +#include <cstdlib>
 +#include <dlfcn.h>
++#include <unistd.h>
 +
 +#ifndef EGL_ANDROID_native_fence_sync
 +#define EGL_SYNC_NATIVE_FENCE_ANDROID 0x3144
@@ -167,27 +174,33 @@ index 0000000..ca6ea9f
 +
 +/* fd == -1 means the first SLOT_READY carried no release fence.
 + * fd == -2 means the selected slot is not released yet; the frame must be
-+ * skipped, not waited on. fd >= 0 is an owned Android SYNC_FD. Ownership
-+ * transfers to EGL only when eglCreateSyncKHR() succeeds; the caller closes
-+ * the fd if this returns false. */
++ * skipped, not waited on. fd >= 0 is an owned Android SYNC_FD; this helper
++ * always takes ownership of fd >= 0 (closing it on early failure, or handing
++ * ownership to eglCreateSyncKHR on success). */
 +inline bool waitNativeFence(int fd) {
 +    if (fd < 0)
 +        return fd == -1;
 +
 +    const auto display = eglGetCurrentDisplay();
-+    if (display == EGL_NO_DISPLAY)
++    const auto create = reinterpret_cast<PFNEGLCREATESYNCKHRPROC>(eglGetProcAddress("eglCreateSyncKHR"));
++    const auto destroy = reinterpret_cast<PFNEGLDESTROYSYNCKHRPROC>(eglGetProcAddress("eglDestroySyncKHR"));
++    if (display == EGL_NO_DISPLAY || !create || !destroy) {
++        close(fd);
 +        return false;
++    }
 +
 +    const EGLint attributes[] = {
 +        EGL_SYNC_NATIVE_FENCE_FD_ANDROID, fd,
 +        EGL_NONE,
 +    };
-+    const EGLSyncKHR sync = eglCreateSyncKHR(display, EGL_SYNC_NATIVE_FENCE_ANDROID, attributes);
-+    if (sync == EGL_NO_SYNC_KHR)
++    const EGLSyncKHR sync = create(display, EGL_SYNC_NATIVE_FENCE_ANDROID, attributes);
++    if (sync == EGL_NO_SYNC_KHR) {
++        close(fd);
 +        return false;
++    }
 +
 +    const bool ok = eglWaitSync(display, sync, 0) == EGL_TRUE;
-+    eglDestroySyncKHR(display, sync);
++    destroy(display, sync);
 +    return ok;
 +}
 +
@@ -292,7 +305,7 @@ index 0000000..ca6ea9f
 +} // namespace AnlandGpuStaging
 +} // namespace Aquamarine
 diff --git a/producers/hyprland/anland_backend/aquamarine/src/backend/anland/AnlandBackend.cpp b/producers/hyprland/anland_backend/aquamarine/src/backend/anland/AnlandBackend.cpp
-index d1f5a0e..cd6eecc 100644
+index d1f5a0e..4edcdbb 100644
 --- a/producers/hyprland/anland_backend/aquamarine/src/backend/anland/AnlandBackend.cpp
 +++ b/producers/hyprland/anland_backend/aquamarine/src/backend/anland/AnlandBackend.cpp
 @@ -1,8 +1,11 @@
@@ -307,7 +320,7 @@ index d1f5a0e..cd6eecc 100644
  #include <fcntl.h>
  #include <sys/timerfd.h>
  #include <unistd.h>
-@@ -129,6 +132,55 @@ bool CAnlandBackend::notifyRenderImportFailure(CSharedPointer<IBuffer> buffer) {
+@@ -129,6 +132,63 @@ bool CAnlandBackend::notifyRenderImportFailure(CSharedPointer<IBuffer> buffer) {
      return true;
  }
  
@@ -360,58 +373,34 @@ index d1f5a0e..cd6eecc 100644
 +    m_lost = true;
 +}
 +
++void CAnlandBackend::noteStagingBusy() {
++    if (m_output) {
++        m_output->m_rendering = false;
++        m_output->needsFrame = false;
++        m_output->m_repaint = true;
++    }
++}
++
  size_t CAnlandBackend::renderBufferCount() const {
      return m_allocator ? m_allocator->buffers.size() : 0;
  }
 diff --git a/producers/hyprland/anland_backend/aquamarine/src/backend/anland/AnlandOutput.cpp b/producers/hyprland/anland_backend/aquamarine/src/backend/anland/AnlandOutput.cpp
-index aa44306..533ed88 100644
+index 1727afb..8e7416c 100644
 --- a/producers/hyprland/anland_backend/aquamarine/src/backend/anland/AnlandOutput.cpp
 +++ b/producers/hyprland/anland_backend/aquamarine/src/backend/anland/AnlandOutput.cpp
-@@ -1,6 +1,10 @@
+@@ -1,5 +1,6 @@
  #include "AnlandOutput.hpp"
  #include "anland_de_backend.h"
 +#include "anland_device.h"
  #include "anland_present.h"
-+#include <EGL/egl.h>
-+#include <EGL/eglext.h>
-+#include <GLES2/gl2.h>
- #include <poll.h>
- #include <unistd.h>
- #include <cerrno>
-@@ -107,6 +111,25 @@ void CAnlandOutput::scheduleFrame(scheduleFrameReason reason) {
-     owner->m_backend->addIdleEvent(m_idle);
- }
- 
-+static int exportFence() {
-+    auto display = eglGetCurrentDisplay();
-+    auto create = reinterpret_cast<PFNEGLCREATESYNCKHRPROC>(eglGetProcAddress("eglCreateSyncKHR"));
-+    auto destroy = reinterpret_cast<PFNEGLDESTROYSYNCKHRPROC>(eglGetProcAddress("eglDestroySyncKHR"));
-+    auto duplicate = reinterpret_cast<PFNEGLDUPNATIVEFENCEFDANDROIDPROC>(eglGetProcAddress("eglDupNativeFenceFDANDROID"));
-+    if (display != EGL_NO_DISPLAY && create && destroy && duplicate) {
-+        const auto sync = create(display, EGL_SYNC_NATIVE_FENCE_ANDROID, nullptr);
-+        if (sync != EGL_NO_SYNC_KHR) {
-+            glFlush();
-+            const int fd = duplicate(display, sync);
-+            destroy(display, sync);
-+            if (fd >= 0)
-+                return fd;
-+        }
-+    }
-+    glFinish(); // Explicit synchronous fallback; -1 is safe for the transport.
-+    return -1;
-+}
-+
- bool CAnlandOutput::test() {
-     auto owner = m_backend.lock();
-     const auto& pending = state->state();
-@@ -156,14 +179,25 @@ bool CAnlandOutput::commit() {
-             " rendering=" + std::to_string(m_rendering));
+ #include <EGL/egl.h>
+ #include <EGL/eglext.h>
+@@ -176,8 +177,17 @@ bool CAnlandOutput::commit() {
          m_rendering = false; m_repaint = true; return false;
      }
--    // Hyprland sets a real EGL fd here, but the Android consumer cannot use it
--    // on this stack. Ignore it and hand off with fd = -1, like niri noforce.
--    const int fence = -1;
-+    int fence = pending.explicitInFence;
+     int fence = pending.explicitInFence;
+-    const bool ownFence = fence < 0;
+-    if (ownFence) fence = exportFence();
 +    bool ownFence = fence < 0;
 +    const bool staging = anland_device_uses_gpu_staging(anland_de_backend_device(owner->m_public));
 +    if (staging) {
@@ -426,15 +415,8 @@ index aa44306..533ed88 100644
      anland_layer_state_t layer = {};
      layer.layer_id = m_layer; layer.buffer_id = uint64_t(buffer->m_slot) + 1;
      layer.destination = {0, 0, current.width, current.height}; layer.visible = true; layer.opacity = 1; layer.acquire_fence_fd = fence;
-     uint64_t id = 0;
-     const int accepted = anland_de_backend_commit(owner->m_public, &layer, 1, &id);
-+    if (ownFence && fence >= 0)
-+        close(fence); // the transport duplicates what it needs for the flip
-     if (accepted != 0) {
-         if (owner->m_backend) owner->m_backend->log(AQ_LOG_ERROR,
-             "anland: commit submit rejected rc=" + std::to_string(accepted) +
 diff --git a/producers/hyprland/anland_backend/aquamarine/src/backend/anland/AnlandSession.cpp b/producers/hyprland/anland_backend/aquamarine/src/backend/anland/AnlandSession.cpp
-index 234b685..1aede00 100644
+index 234b685..a86e1b1 100644
 --- a/producers/hyprland/anland_backend/aquamarine/src/backend/anland/AnlandSession.cpp
 +++ b/producers/hyprland/anland_backend/aquamarine/src/backend/anland/AnlandSession.cpp
 @@ -1,4 +1,5 @@
@@ -443,7 +425,7 @@ index 234b685..1aede00 100644
  #include "AnlandOutput.hpp"
  #include "anland_audio.h"
  #include "anland_camera.h"
-@@ -53,6 +54,16 @@ void CAnlandBackend::service() {
+@@ -53,11 +54,25 @@ void CAnlandBackend::service() {
              auto device = anland_de_backend_device(m_public);
              anland_device_set_pre_release_cb(device, [](void*) { anland_audio_set_fd(-1); anland_camera_clear(); }, this);
              anland_device_set_fallback_cb(device, [](void* data) { static_cast<CAnlandBackend*>(data)->m_lost = true; }, this);
@@ -460,6 +442,15 @@ index 234b685..1aede00 100644
          }
      }
      if (m_public) {
+         auto device = anland_de_backend_device(m_public);
+         if (retry && !releaseFault && !anland_device_is_connected(device)) {
++            auto& staging = AnlandGpuStaging::Import::instance();
++            staging.refresh();
++            if (staging.available())
++                anland_device_allow_gpu_staging(device);
+             if (!anland_device_is_daemon_alive(device)) anland_de_backend_reopen(m_public, std::getenv("ANLAND_SOCKET"));
+             if (anland_de_backend_reconnect(m_public) == 0) {
+                 m_backend->log(AQ_LOG_DEBUG, "anland: consumer session connected; pumping target publication");
 diff --git a/producers/hyprland/anland_backend/aquamarine/src/backend/anland/anland.cmake b/producers/hyprland/anland_backend/aquamarine/src/backend/anland/anland.cmake
 index 73adcd6..43ff9f9 100644
 --- a/producers/hyprland/anland_backend/aquamarine/src/backend/anland/anland.cmake
@@ -471,20 +462,19 @@ index 73adcd6..43ff9f9 100644
 -target_link_libraries(aquamarine Anland::Producer)
 +target_link_libraries(aquamarine Anland::Producer ${CMAKE_DL_LIBS})
 diff --git a/producers/hyprland/anland_backend/hyprland/src/anland/Bridge.cpp b/producers/hyprland/anland_backend/hyprland/src/anland/Bridge.cpp
-index aee102b..46c4383 100644
+index aee102b..9ae3684 100644
 --- a/producers/hyprland/anland_backend/hyprland/src/anland/Bridge.cpp
 +++ b/producers/hyprland/anland_backend/hyprland/src/anland/Bridge.cpp
-@@ -3,9 +3,58 @@
+@@ -3,9 +3,65 @@
  #include "../Compositor.hpp"
  #include <drm_fourcc.h>
  #include <aquamarine/output/Output.hpp>
 +#include <aquamarine/backend/AnlandBackend.hpp>
-+#include <unistd.h>
  
  static WP<Aquamarine::CAnlandBackend> schedulingBackend;
  
-+Anland::CStagingFrame::CStagingFrame(SP<Aquamarine::IOutput> output, SP<Aquamarine::IBuffer> buffer) {
-+    if (!output || !buffer)
++Anland::CStagingFrame::CStagingFrame(SP<Aquamarine::IOutput> output, SP<Aquamarine::IBuffer> buffer, bool normalMode) {
++    if (!normalMode || !output || !buffer)
 +        return;
 +
 +    const auto implementation = output->getBackend();
@@ -497,10 +487,17 @@ index aee102b..46c4383 100644
 +    if (!owner->gpuStagingActive())
 +        return;
 +
-+    // This runs with the GL context current, inside beginRender(), before the
-+    // dmabuf is imported as an EGLImage and painted.
-+    if (!owner->stagingTargetReady() || !buffer->dmabuf().success) {
++    // This runs inside beginRender() after initRender(), before the dmabuf
++    // is imported as an EGLImage and painted.
++    if (!owner->stagingTargetReady()) {
 +        m_ok = false;
++        owner->noteStagingBusy();
++        return;
++    }
++
++    if (!buffer->dmabuf().success) {
++        m_ok = false;
++        m_failed = true;
 +        owner->notifyStagingFailure();
 +        return;
 +    }
@@ -508,12 +505,12 @@ index aee102b..46c4383 100644
 +    const int fd = owner->takeStagingSlotFence();
 +    if (fd < -1) {
 +        m_ok = false;
-+        owner->notifyStagingFailure();
++        owner->noteStagingBusy();
 +        return;
 +    }
 +    if (fd >= 0 && !owner->queueStagingReleaseWait(fd)) {
 +        m_ok = false;
-+        close(fd);
++        m_failed = true;
 +        owner->notifyStagingFailure();
 +        return;
 +    }
@@ -521,6 +518,7 @@ index aee102b..46c4383 100644
 +    m_scope = owner->beginStagingImport(buffer->dmabuf().fds[0]);
 +    if (!m_scope) {
 +        m_ok = false;
++        m_failed = true;
 +        owner->notifyStagingFailure();
 +        return;
 +    }
@@ -534,10 +532,10 @@ index aee102b..46c4383 100644
      for (const auto& impl : aq->getImplementations()) {
          if (impl->type() != Aquamarine::AQ_BACKEND_ANLAND) continue;
 diff --git a/producers/hyprland/anland_backend/hyprland/src/anland/Bridge.hpp b/producers/hyprland/anland_backend/hyprland/src/anland/Bridge.hpp
-index d129c2c..40d8069 100644
+index d129c2c..1825264 100644
 --- a/producers/hyprland/anland_backend/hyprland/src/anland/Bridge.hpp
 +++ b/producers/hyprland/anland_backend/hyprland/src/anland/Bridge.hpp
-@@ -1,11 +1,31 @@
+@@ -1,11 +1,34 @@
  #pragma once
  #include <aquamarine/backend/Backend.hpp>
 +#include <aquamarine/buffer/Buffer.hpp>
@@ -553,16 +551,19 @@ index d129c2c..40d8069 100644
 +     * GPU-uncached import active for the EGLImage creation that follows. */
 +    class CStagingFrame {
 +      public:
-+        CStagingFrame(SP<Aquamarine::IOutput> output, SP<Aquamarine::IBuffer> buffer);
++        CStagingFrame(SP<Aquamarine::IOutput> output, SP<Aquamarine::IBuffer> buffer, bool normalMode = true);
 +        ~CStagingFrame();
 +        CStagingFrame(const CStagingFrame&) = delete;
 +        CStagingFrame& operator=(const CStagingFrame&) = delete;
 +        explicit operator bool() const { return m_ok; }
++        bool failed() const { return m_failed; }
 +
 +      private:
-+        // Non-Anland sessions are not a staging failure; only an active
-+        // staging session that could not be prepared returns false.
++        // Non-Anland sessions and non-normal render passes leave m_ok = true.
++        // When an active staging slot is not released yet (fd == -2), m_ok is
++        // false while m_failed stays false so the frame is skipped cleanly.
 +        bool m_ok = true;
++        bool m_failed = false;
 +        void* m_scope = nullptr;
 +    };
 +
