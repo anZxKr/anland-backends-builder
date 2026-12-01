@@ -6,16 +6,15 @@ on:
       target:
         description: 'WM/compositor to build'
         required: true
-        default: 'niri-noforce'
+        default: 'hyprland-gpu-staging'
         type: choice
         options:
-          - niri-noforce
           - hyprland
           - hyprland-gpu-staging
           - denial-wm
 
 env:
-  TARGET: ${{ github.event.inputs.target || 'niri-noforce' }}
+  TARGET: ${{ github.event.inputs.target || 'hyprland-gpu-staging' }}
   ROOTFS_URL: 'https://images.linuxcontainers.org/images/fedora/45/arm64/default/20261117_20%3A33/rootfs.tar.xz'
   ROOTFS_SHA: 'dd394806e0a7d933feca226293a9a621ea99ef5d5dca1ecb1a6229b178b76ac8'
 
@@ -33,24 +32,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: builder
-
-      - name: Prepare niri noforce recipe
-        if: env.TARGET == 'niri-noforce'
-        run: |
-          cd anland/producers/niri
-          python3 - <<'PY'
-          p = 'Fedora44_v5/niri/mod.rs'
-          s = open(p).read()
-          old = '        let fence = if gpu_staging && (!drew || !force_sync) {\n            let fence = if drew { sync.export() } else { release.as_ref().and_then(|f| f.export().ok()) };\n            if (drew || release.is_some()) && fence.is_none() {\n                warn!("anland: GPU staging fence export failed; retiring slot");\n                self.client.drop_session();\n                self.on_session_lost(niri);\n                return RenderResult::Skipped;\n            }\n            fence'
-          new = '        let fence = if gpu_staging {\n            /* G52/kbase JM cannot export a real cross-process SYNC_FD. The ICD\n             * workaround hands back a reused/stale Android sync_file, which the\n             * consumer may reject. It explicitly handles fd == -1, so always\n             * submit without a fence instead of sending a bogus one. */\n            warn!("anland: GPU staging submit WITHOUT fence (noforce build)");\n            None'
-          assert s.count(old) == 1, 'GPU staging fence block not found'
-          open(p, 'w').write(s.replace(old, new))
-          print('noforce patch applied')
-          PY
-          cp -a Fedora44_v5 Fedora45_v5
-          sed -i "s/44/45/g" Fedora45_v5/build.sh
-          sed -i "s|fedora_run rpm -K |fedora_run rpm -K --nosignature |" Fedora45_v5/build.sh
-          grep -nE "rpm -K|VERSION_ID" Fedora45_v5/build.sh
 
       - name: Prepare hyprland recipe
         if: env.TARGET == 'hyprland' || env.TARGET == 'hyprland-gpu-staging'
@@ -227,9 +208,7 @@ jobs:
               chown -R builder:builder /home/builder/.local /home/builder/.config /home/builder/.cache
               printf "%s\n" "#!/bin/bash" "args=()" "for a in \"\$@\"; do" "  [[ \$a == --source ]] && a=--srpm" "  args+=(\"\$a\")" "done" "exec /usr/bin/dnf \"\${args[@]}\"" > /usr/local/bin/dnf
               chmod 755 /usr/local/bin/dnf
-              if [[ "$TARGET" == "niri-noforce" ]]; then
-                DIR=/work/producers/niri/Fedora45_v5
-              elif [[ "$TARGET" == "denial-wm" ]]; then
+              if [[ "$TARGET" == "denial-wm" ]]; then
                 DIR=/work/producers/denial/Fedora45_v5
               else
                 DIR=/work/producers/hyprland/Fedora45_v5
@@ -279,7 +258,6 @@ jobs:
         with:
           name: ${{ env.TARGET }}-fedora45
           path: |
-            anland/producers/niri/Fedora45_v5/artifacts/
             anland/producers/hyprland/Fedora45_v5/artifacts/
             anland/producers/denial/Fedora45_v5/artifacts/
           if-no-files-found: ignore
