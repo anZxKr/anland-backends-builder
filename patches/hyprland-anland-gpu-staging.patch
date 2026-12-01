@@ -1,0 +1,571 @@
+diff --git a/producers/hyprland/Fedora44_v5/hyprland.patch b/producers/hyprland/Fedora44_v5/hyprland.patch
+index c6d4e88..1f9516d 100644
+--- a/producers/hyprland/Fedora44_v5/hyprland.patch
++++ b/producers/hyprland/Fedora44_v5/hyprland.patch
+@@ -737,8 +737,15 @@ Subject: Anland v5 hyprland native integration (Debian 13)
+  #include "Renderer.hpp"
+  #include "../Compositor.hpp"
+  #include "../helpers/math/Math.hpp"
+-@@ -1721,6 +1722,8 @@ bool IHyprRenderer::beginRender(PHLMONIT
++@@ -1721,6 +1722,15 @@ bool IHyprRenderer::beginRender(PHLMONIT
+  
+++    Anland::CStagingFrame staging{pMonitor->m_output, m_currentBuffer};
+++    if (!staging) {
+++        Log::logger->log(Log::ERR, "anland: staging frame not ready for output {}, skipping", pMonitor->m_name);
+++        if (m_renderMode == RENDER_MODE_NORMAL)
+++            Anland::renderImportFailed(pMonitor->m_output, m_currentBuffer);
+++        return false;
+++    }
+      if (!initRenderBuffer(m_currentBuffer, pMonitor->m_output->state->state().drmFormat)) {
+          Log::logger->log(Log::ERR, "failed to start a render pass for output {}, no RBO could be obtained", pMonitor->m_name);
+ +        if (m_renderMode == RENDER_MODE_NORMAL)
+diff --git a/producers/hyprland/Fedora44_v5/sources.json b/producers/hyprland/Fedora44_v5/sources.json
+index 0621d95..f350b92 100644
+--- a/producers/hyprland/Fedora44_v5/sources.json
++++ b/producers/hyprland/Fedora44_v5/sources.json
+@@ -3,24 +3,54 @@
+   "private_prefix": "/usr/lib64/hyprland-anland",
+   "public_linkage": "built-in-once-in-private-aquamarine",
+   "sources": {
+-    "hyprwayland-scanner": { "url": "https://github.com/hyprwm/hyprwayland-scanner.git" },
+-    "hyprland-protocols": { "url": "https://github.com/hyprwm/hyprland-protocols.git" },
+-    "hyprutils": { "url": "https://github.com/hyprwm/hyprutils.git", "revision": "a2dbd8a4cc51f7cbe4224732668392bb1aa79df2" },
+-    "hyprlang": { "url": "https://github.com/hyprwm/hyprlang.git" },
+-    "hyprgraphics": { "url": "https://github.com/hyprwm/hyprgraphics.git" },
+-    "aquamarine": { "url": "https://github.com/hyprwm/aquamarine.git", "revision": "f31c47a1b9d300847d8fc3108ad959448103dfc1" },
+-    "hyprland": { "url": "https://github.com/hyprwm/Hyprland.git", "revision": "39d7e209c79d451efab1b21151d5938289da838d" },
+-    "hyprwire": { "url": "https://github.com/hyprwm/hyprwire.git" },
+-    "hyprcursor": { "url": "https://github.com/hyprwm/hyprcursor.git" },
+-    "glaze": { "url": "https://github.com/stephenberry/glaze.git", "revision": "b518eec7a22e56ffa238b072c07f47efa7cea97f" }
++    "hyprwayland-scanner": {
++      "url": "https://github.com/hyprwm/hyprwayland-scanner.git"
++    },
++    "hyprland-protocols": {
++      "url": "https://github.com/hyprwm/hyprland-protocols.git"
++    },
++    "hyprutils": {
++      "url": "https://github.com/hyprwm/hyprutils.git",
++      "revision": "a2dbd8a4cc51f7cbe4224732668392bb1aa79df2"
++    },
++    "hyprlang": {
++      "url": "https://github.com/hyprwm/hyprlang.git"
++    },
++    "hyprgraphics": {
++      "url": "https://github.com/hyprwm/hyprgraphics.git"
++    },
++    "aquamarine": {
++      "url": "https://github.com/hyprwm/aquamarine.git",
++      "revision": "f31c47a1b9d300847d8fc3108ad959448103dfc1"
++    },
++    "hyprland": {
++      "url": "https://github.com/hyprwm/Hyprland.git",
++      "revision": "39d7e209c79d451efab1b21151d5938289da838d"
++    },
++    "hyprwire": {
++      "url": "https://github.com/hyprwm/hyprwire.git"
++    },
++    "hyprcursor": {
++      "url": "https://github.com/hyprwm/hyprcursor.git"
++    },
++    "glaze": {
++      "url": "https://github.com/stephenberry/glaze.git",
++      "revision": "b518eec7a22e56ffa238b072c07f47efa7cea97f"
++    }
+   },
+   "plugins": {
+-    "hyprgrass": { "url": "https://github.com/horriblename/hyprgrass.git", "revision": "a8979156cd87e7c58d126ac0437cae498a5b2d18" },
+-    "wf-touch": { "url": "https://github.com/WayfireWM/wf-touch.git", "revision": "8974eb0f6a65464b63dd03b842795cb441fb6403" }
++    "hyprgrass": {
++      "url": "https://github.com/horriblename/hyprgrass.git",
++      "revision": "a8979156cd87e7c58d126ac0437cae498a5b2d18"
++    },
++    "wf-touch": {
++      "url": "https://github.com/WayfireWM/wf-touch.git",
++      "revision": "8974eb0f6a65464b63dd03b842795cb441fb6403"
++    }
+   },
+   "patches": {
+     "aquamarine.patch": "da8f1577eb2a8d3907119b61b1c45104a6fe04f0297a82f2dec120071207df01",
+-    "hyprland.patch": "d4a72c60cac991ae42b7f8949db89923c5566761d02fa46de84b58ed49ec610a",
++    "hyprland.patch": "69e88c52114b4eeb83e2e7983cb9894a4d04204b2fb5b543caa9f85bca0f51d6",
+     "hyprgrass.patch": "b9c076e74a158c8cd05f5636e428297556e5b8d4d64a2068479729c2b277c8d6"
+   }
+ }
+diff --git a/producers/hyprland/Fedora44_v5/startup.sh b/producers/hyprland/Fedora44_v5/startup.sh
+index c541265..6be36ac 100644
+--- a/producers/hyprland/Fedora44_v5/startup.sh
++++ b/producers/hyprland/Fedora44_v5/startup.sh
+@@ -9,6 +9,10 @@ export PATH="$base/bin:$PATH"
+ export ANLAND=1 ANLAND_SOCKET=${ANLAND_SOCKET:-/run/display.sock}
+ export ANLAND_DRM_DEVICE=${ANLAND_DRM_DEVICE:-/dev/dri/renderD128}
+ export XWAYLAND_GBM_DEVICE=${XWAYLAND_GBM_DEVICE:-$ANLAND_DRM_DEVICE}
++# GPU staging uses the native PanVK ICD already loaded by Zink. RTLD_NOLOAD
++# refuses a second copy, so the path must be absolute.
++export ANLAND_PANVK_ICD=${ANLAND_PANVK_ICD:-/opt/panvk-anland/libvulkan_panfrost.so}
++export PANVK_KBASE_DRM_NODE=${PANVK_KBASE_DRM_NODE:-/dev/dri/renderD128}
+ export XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=Hyprland
+ export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+ die() { printf 'hyprland-anland: %s\n' "$*" >&2; exit 1; }
+diff --git a/producers/hyprland/anland_backend/aquamarine/include/aquamarine/backend/AnlandBackend.hpp b/producers/hyprland/anland_backend/aquamarine/include/aquamarine/backend/AnlandBackend.hpp
+index d46a219..57e83d6 100644
+--- a/producers/hyprland/anland_backend/aquamarine/include/aquamarine/backend/AnlandBackend.hpp
++++ b/producers/hyprland/anland_backend/aquamarine/include/aquamarine/backend/AnlandBackend.hpp
+@@ -54,6 +54,21 @@ namespace Aquamarine {
+         // Called on AQ's dispatch thread. Ignore failures belonging to old images.
+         // Transport teardown is deferred to service(), never reentered from rendering.
+         bool notifyRenderImportFailure(Hyprutils::Memory::CSharedPointer<IBuffer> buffer);
++        // GPU-staging preparation failed before a buffer was imported. Fail the
++        // session without needing a CAnlandBuffer (not visible to the WM side).
++        void notifyStagingFailure();
++        anland_de_backend* stagingBackend() const { return m_public; }
++        uint64_t stagingGeneration() const { return m_generation; }
++        bool gpuStagingActive() const;
++        bool stagingTargetReady() const;
++        // Returns -1 (first slot / no staging), -2 (slot not released yet), or
++        // an owned SYNC_FD that the caller must import or close.
++        int takeStagingSlotFence();
++        // GPU-side fence wait and scoped PanVK import, performed inside
++        // Aquamarine where the transport and EGL headers are available.
++        bool queueStagingReleaseWait(int fd);
++        void* beginStagingImport(int fd);
++        static void endStagingImport(void* handle);
+         void (*onClipboardFromConsumer)(const char*, size_t, void*) = nullptr;
+         void* m_clipboardFromConsumerUserdata = nullptr;
+         void (*onTextFromConsumer)(const char*, size_t, void*) = nullptr;
+diff --git a/producers/hyprland/anland_backend/aquamarine/include/aquamarine/backend/AnlandGpuStaging.hpp b/producers/hyprland/anland_backend/aquamarine/include/aquamarine/backend/AnlandGpuStaging.hpp
+new file mode 100644
+index 0000000..ca6ea9f
+--- /dev/null
++++ b/producers/hyprland/anland_backend/aquamarine/include/aquamarine/backend/AnlandGpuStaging.hpp
+@@ -0,0 +1,153 @@
++/*
++    SPDX-License-Identifier: GPL-2.0-or-later
++
++    Native GPU-staging helpers for the Anland/Hyprland producer.
++
++    The transport hands the producer a release SYNC_FD for the slot it wants
++    painted next. It must be queued on the GPU (not polled on the CPU) before
++    the slot is drawn into. Texture imports also have to use the private
++    PanVK GPU-uncached scope, or Zink sees a cached texture and falls back to
++    CPU blits.
++*/
++#pragma once
++
++#include <EGL/egl.h>
++#include <EGL/eglext.h>
++
++#include <cstdlib>
++#include <dlfcn.h>
++
++#ifndef EGL_ANDROID_native_fence_sync
++#define EGL_SYNC_NATIVE_FENCE_ANDROID 0x3144
++#define EGL_SYNC_NATIVE_FENCE_FD_ANDROID 0x3145
++#endif
++
++namespace Aquamarine {
++namespace AnlandGpuStaging {
++
++/* fd == -1 means the first SLOT_READY carried no release fence.
++ * fd == -2 means the selected slot is not released yet; the frame must be
++ * skipped, not waited on. fd >= 0 is an owned Android SYNC_FD. Ownership
++ * transfers to EGL only when eglCreateSyncKHR() succeeds; the caller closes
++ * the fd if this returns false. */
++inline bool waitNativeFence(int fd) {
++    if (fd < 0)
++        return fd == -1;
++
++    const auto display = eglGetCurrentDisplay();
++    if (display == EGL_NO_DISPLAY)
++        return false;
++
++    const EGLint attributes[] = {
++        EGL_SYNC_NATIVE_FENCE_FD_ANDROID, fd,
++        EGL_NONE,
++    };
++    const EGLSyncKHR sync = eglCreateSyncKHR(display, EGL_SYNC_NATIVE_FENCE_ANDROID, attributes);
++    if (sync == EGL_NO_SYNC_KHR)
++        return false;
++
++    const bool ok = eglWaitSync(display, sync, 0) == EGL_TRUE;
++    eglDestroySyncKHR(display, sync);
++    return ok;
++}
++
++/* RTLD_NOLOAD deliberately refuses to load a second copy: the ICD must
++ * already be loaded by Zink. */
++class Import {
++  public:
++    using ScopeFn = int (*)(int);
++
++    static Import& instance() {
++        static Import s;
++        return s;
++    }
++
++    ~Import() {
++        if (m_library)
++            dlclose(m_library);
++    }
++
++    Import(const Import&) = delete;
++    Import& operator=(const Import&) = delete;
++
++    void refresh() {
++        if (m_scope)
++            return;
++        const char* path = std::getenv("ANLAND_PANVK_ICD");
++        if (!path || path[0] != '/')
++            return;
++        void* library = dlopen(path, RTLD_NOLOAD | RTLD_NOW);
++        if (!library)
++            return;
++        void* symbol = dlsym(library, "panvk_kbase_scoped_gpu_uncached_import");
++        if (!symbol) {
++            dlclose(library);
++            return;
++        }
++        m_library = library;
++        m_scope = reinterpret_cast<ScopeFn>(symbol);
++    }
++
++    bool available() const { return m_scope != nullptr; }
++
++    class Scope {
++      public:
++        Scope() = default;
++        Scope(ScopeFn fn, int fd) { begin(fn, fd); }
++        ~Scope() { finish(); }
++
++        Scope(const Scope&) = delete;
++        Scope& operator=(const Scope&) = delete;
++
++        Scope(Scope&& other) noexcept : m_scope(other.m_scope), m_active(other.m_active) {
++            other.m_scope = nullptr;
++            other.m_active = false;
++        }
++
++        Scope& operator=(Scope&& other) noexcept {
++            if (this == &other)
++                return *this;
++            finish();
++            m_scope = other.m_scope;
++            m_active = other.m_active;
++            other.m_scope = nullptr;
++            other.m_active = false;
++            return *this;
++        }
++
++        void begin(ScopeFn fn, int fd) {
++            if (m_active || !fn || fd < 0)
++                return;
++            m_scope = fn;
++            m_active = fn(fd) >= 0;
++            if (!m_active)
++                m_scope = nullptr;
++        }
++
++        bool active() const { return m_active; }
++
++        bool finish() {
++            if (!m_active)
++                return false;
++            m_active = false;
++            const bool ok = m_scope(-1) == 1;
++            m_scope = nullptr;
++            return ok;
++        }
++
++      private:
++        ScopeFn m_scope = nullptr;
++        bool m_active = false;
++    };
++
++    Scope scope(int fd) const { return Scope(m_scope, fd); }
++
++  private:
++    Import() = default;
++
++    void* m_library = nullptr;
++    ScopeFn m_scope = nullptr;
++};
++
++} // namespace AnlandGpuStaging
++} // namespace Aquamarine
+diff --git a/producers/hyprland/anland_backend/aquamarine/src/backend/anland/AnlandBackend.cpp b/producers/hyprland/anland_backend/aquamarine/src/backend/anland/AnlandBackend.cpp
+index d1f5a0e..cd6eecc 100644
+--- a/producers/hyprland/anland_backend/aquamarine/src/backend/anland/AnlandBackend.cpp
++++ b/producers/hyprland/anland_backend/aquamarine/src/backend/anland/AnlandBackend.cpp
+@@ -1,8 +1,11 @@
+ #include <aquamarine/backend/AnlandBackend.hpp>
++#include <aquamarine/backend/AnlandGpuStaging.hpp>
+ #include "AnlandOutput.hpp"
+ #include "AnlandInput.hpp"
+ #include "anland_audio.h"
+ #include "anland_camera.h"
++#include "anland_de_backend.h"
++#include "anland_device.h"
+ #include <fcntl.h>
+ #include <sys/timerfd.h>
+ #include <unistd.h>
+@@ -129,6 +132,55 @@ bool CAnlandBackend::notifyRenderImportFailure(CSharedPointer<IBuffer> buffer) {
+     return true;
+ }
+ 
++bool CAnlandBackend::queueStagingReleaseWait(int fd) {
++    return AnlandGpuStaging::waitNativeFence(fd);
++}
++
++void* CAnlandBackend::beginStagingImport(int fd) {
++    auto scope = new AnlandGpuStaging::Import::Scope(AnlandGpuStaging::Import::instance().scope(fd));
++    if (!scope->active()) {
++        delete scope;
++        return nullptr;
++    }
++    return scope;
++}
++
++void CAnlandBackend::endStagingImport(void* handle) {
++    auto scope = static_cast<AnlandGpuStaging::Import::Scope*>(handle);
++    if (!scope)
++        return;
++    scope->finish();
++    delete scope;
++}
++
++bool CAnlandBackend::gpuStagingActive() const {
++    return m_public && anland_device_uses_gpu_staging(anland_de_backend_device(m_public));
++}
++
++bool CAnlandBackend::stagingTargetReady() const {
++    if (!m_public || !m_generation)
++        return false;
++    anland_de_target_t target = {};
++    return anland_de_backend_get_writable_target(m_public, &target) == 0 && target.generation == m_generation;
++}
++
++int CAnlandBackend::takeStagingSlotFence() {
++    if (!gpuStagingActive())
++        return -1;
++    return anland_device_take_slot_fence(anland_de_backend_device(m_public));
++}
++
++void CAnlandBackend::notifyStagingFailure() {
++    if (m_backend)
++        m_backend->log(AQ_LOG_ERROR, "anland: GPU staging release fence failed; retiring consumer session");
++    if (m_output) {
++        m_output->m_rendering = false;
++        m_output->needsFrame = false;
++        m_output->m_repaint = true;
++    }
++    m_lost = true;
++}
++
+ size_t CAnlandBackend::renderBufferCount() const {
+     return m_allocator ? m_allocator->buffers.size() : 0;
+ }
+diff --git a/producers/hyprland/anland_backend/aquamarine/src/backend/anland/AnlandOutput.cpp b/producers/hyprland/anland_backend/aquamarine/src/backend/anland/AnlandOutput.cpp
+index aa44306..533ed88 100644
+--- a/producers/hyprland/anland_backend/aquamarine/src/backend/anland/AnlandOutput.cpp
++++ b/producers/hyprland/anland_backend/aquamarine/src/backend/anland/AnlandOutput.cpp
+@@ -1,6 +1,10 @@
+ #include "AnlandOutput.hpp"
+ #include "anland_de_backend.h"
++#include "anland_device.h"
+ #include "anland_present.h"
++#include <EGL/egl.h>
++#include <EGL/eglext.h>
++#include <GLES2/gl2.h>
+ #include <poll.h>
+ #include <unistd.h>
+ #include <cerrno>
+@@ -107,6 +111,25 @@ void CAnlandOutput::scheduleFrame(scheduleFrameReason reason) {
+     owner->m_backend->addIdleEvent(m_idle);
+ }
+ 
++static int exportFence() {
++    auto display = eglGetCurrentDisplay();
++    auto create = reinterpret_cast<PFNEGLCREATESYNCKHRPROC>(eglGetProcAddress("eglCreateSyncKHR"));
++    auto destroy = reinterpret_cast<PFNEGLDESTROYSYNCKHRPROC>(eglGetProcAddress("eglDestroySyncKHR"));
++    auto duplicate = reinterpret_cast<PFNEGLDUPNATIVEFENCEFDANDROIDPROC>(eglGetProcAddress("eglDupNativeFenceFDANDROID"));
++    if (display != EGL_NO_DISPLAY && create && destroy && duplicate) {
++        const auto sync = create(display, EGL_SYNC_NATIVE_FENCE_ANDROID, nullptr);
++        if (sync != EGL_NO_SYNC_KHR) {
++            glFlush();
++            const int fd = duplicate(display, sync);
++            destroy(display, sync);
++            if (fd >= 0)
++                return fd;
++        }
++    }
++    glFinish(); // Explicit synchronous fallback; -1 is safe for the transport.
++    return -1;
++}
++
+ bool CAnlandOutput::test() {
+     auto owner = m_backend.lock();
+     const auto& pending = state->state();
+@@ -156,14 +179,25 @@ bool CAnlandOutput::commit() {
+             " rendering=" + std::to_string(m_rendering));
+         m_rendering = false; m_repaint = true; return false;
+     }
+-    // Hyprland sets a real EGL fd here, but the Android consumer cannot use it
+-    // on this stack. Ignore it and hand off with fd = -1, like niri noforce.
+-    const int fence = -1;
++    int fence = pending.explicitInFence;
++    bool ownFence = fence < 0;
++    const bool staging = anland_device_uses_gpu_staging(anland_de_backend_device(owner->m_public));
++    if (staging) {
++        // The Android consumer waits on a real native SYNC_FD. Do not forward
++        // Hyprland's explicit-sync fd: it is not guaranteed to be a usable
++        // cross-process sync_file on this kbase stack.
++        fence = exportFence();
++        ownFence = true;
++    } else if (ownFence) {
++        fence = exportFence();
++    }
+     anland_layer_state_t layer = {};
+     layer.layer_id = m_layer; layer.buffer_id = uint64_t(buffer->m_slot) + 1;
+     layer.destination = {0, 0, current.width, current.height}; layer.visible = true; layer.opacity = 1; layer.acquire_fence_fd = fence;
+     uint64_t id = 0;
+     const int accepted = anland_de_backend_commit(owner->m_public, &layer, 1, &id);
++    if (ownFence && fence >= 0)
++        close(fence); // the transport duplicates what it needs for the flip
+     if (accepted != 0) {
+         if (owner->m_backend) owner->m_backend->log(AQ_LOG_ERROR,
+             "anland: commit submit rejected rc=" + std::to_string(accepted) +
+diff --git a/producers/hyprland/anland_backend/aquamarine/src/backend/anland/AnlandSession.cpp b/producers/hyprland/anland_backend/aquamarine/src/backend/anland/AnlandSession.cpp
+index 234b685..1aede00 100644
+--- a/producers/hyprland/anland_backend/aquamarine/src/backend/anland/AnlandSession.cpp
++++ b/producers/hyprland/anland_backend/aquamarine/src/backend/anland/AnlandSession.cpp
+@@ -1,4 +1,5 @@
+ #include <aquamarine/backend/AnlandBackend.hpp>
++#include <aquamarine/backend/AnlandGpuStaging.hpp>
+ #include "AnlandOutput.hpp"
+ #include "anland_audio.h"
+ #include "anland_camera.h"
+@@ -53,6 +54,16 @@ void CAnlandBackend::service() {
+             auto device = anland_de_backend_device(m_public);
+             anland_device_set_pre_release_cb(device, [](void*) { anland_audio_set_fd(-1); anland_camera_clear(); }, this);
+             anland_device_set_fallback_cb(device, [](void* data) { static_cast<CAnlandBackend*>(data)->m_lost = true; }, this);
++
++            // Opt into the GPU-staging transport only when the PanVK ICD already
++            // loaded by Zink exposes the private scoped-import hook. Otherwise
++            // leave the legacy EGL CPU-upload path untouched.
++            auto& staging = AnlandGpuStaging::Import::instance();
++            staging.refresh();
++            if (staging.available()) {
++                anland_device_allow_gpu_staging(device);
++                m_backend->log(AQ_LOG_DEBUG, "anland: GPU staging enabled (native PanVK fences)");
++            }
+         }
+     }
+     if (m_public) {
+diff --git a/producers/hyprland/anland_backend/aquamarine/src/backend/anland/anland.cmake b/producers/hyprland/anland_backend/aquamarine/src/backend/anland/anland.cmake
+index 73adcd6..43ff9f9 100644
+--- a/producers/hyprland/anland_backend/aquamarine/src/backend/anland/anland.cmake
++++ b/producers/hyprland/anland_backend/aquamarine/src/backend/anland/anland.cmake
+@@ -4,4 +4,4 @@ include("${CMAKE_CURRENT_LIST_DIR}/public/libdisplay_producer/producer.cmake")
+ anland_add_producer_target(anland_producer STATIC)
+ add_library(Anland::Producer ALIAS anland_producer)
+ # Upstream Aquamarine uses the plain target_link_libraries signature.
+-target_link_libraries(aquamarine Anland::Producer)
++target_link_libraries(aquamarine Anland::Producer ${CMAKE_DL_LIBS})
+diff --git a/producers/hyprland/anland_backend/hyprland/src/anland/Bridge.cpp b/producers/hyprland/anland_backend/hyprland/src/anland/Bridge.cpp
+index aee102b..46c4383 100644
+--- a/producers/hyprland/anland_backend/hyprland/src/anland/Bridge.cpp
++++ b/producers/hyprland/anland_backend/hyprland/src/anland/Bridge.cpp
+@@ -3,9 +3,58 @@
+ #include "../Compositor.hpp"
+ #include <drm_fourcc.h>
+ #include <aquamarine/output/Output.hpp>
++#include <aquamarine/backend/AnlandBackend.hpp>
++#include <unistd.h>
+ 
+ static WP<Aquamarine::CAnlandBackend> schedulingBackend;
+ 
++Anland::CStagingFrame::CStagingFrame(SP<Aquamarine::IOutput> output, SP<Aquamarine::IBuffer> buffer) {
++    if (!output || !buffer)
++        return;
++
++    const auto implementation = output->getBackend();
++    if (!implementation || implementation->type() != Aquamarine::AQ_BACKEND_ANLAND)
++        return;
++    const auto owner = Hyprutils::Memory::dynamicPointerCast<Aquamarine::CAnlandBackend>(implementation);
++    if (!owner)
++        return;
++
++    if (!owner->gpuStagingActive())
++        return;
++
++    // This runs with the GL context current, inside beginRender(), before the
++    // dmabuf is imported as an EGLImage and painted.
++    if (!owner->stagingTargetReady() || !buffer->dmabuf().success) {
++        m_ok = false;
++        owner->notifyStagingFailure();
++        return;
++    }
++
++    const int fd = owner->takeStagingSlotFence();
++    if (fd < -1) {
++        m_ok = false;
++        owner->notifyStagingFailure();
++        return;
++    }
++    if (fd >= 0 && !owner->queueStagingReleaseWait(fd)) {
++        m_ok = false;
++        close(fd);
++        owner->notifyStagingFailure();
++        return;
++    }
++
++    m_scope = owner->beginStagingImport(buffer->dmabuf().fds[0]);
++    if (!m_scope) {
++        m_ok = false;
++        owner->notifyStagingFailure();
++        return;
++    }
++}
++
++Anland::CStagingFrame::~CStagingFrame() {
++    Aquamarine::CAnlandBackend::endStagingImport(m_scope);
++}
++
+ void Anland::bind(SP<Aquamarine::CBackend> aq) {
+     for (const auto& impl : aq->getImplementations()) {
+         if (impl->type() != Aquamarine::AQ_BACKEND_ANLAND) continue;
+diff --git a/producers/hyprland/anland_backend/hyprland/src/anland/Bridge.hpp b/producers/hyprland/anland_backend/hyprland/src/anland/Bridge.hpp
+index d129c2c..40d8069 100644
+--- a/producers/hyprland/anland_backend/hyprland/src/anland/Bridge.hpp
++++ b/producers/hyprland/anland_backend/hyprland/src/anland/Bridge.hpp
+@@ -1,11 +1,31 @@
+ #pragma once
+ #include <aquamarine/backend/Backend.hpp>
++#include <aquamarine/buffer/Buffer.hpp>
+ #include <sys/types.h>
++#include <memory>
+ #include "../helpers/memory/Memory.hpp"
+ class IDataSource;
+ class IKeyboard;
+ struct wl_client;
+ namespace Anland {
++    /* RAII guard around one Anland staging frame. It queues the consumer's
++     * release SYNC_FD on the GPU before drawing, and keeps the private PanVK
++     * GPU-uncached import active for the EGLImage creation that follows. */
++    class CStagingFrame {
++      public:
++        CStagingFrame(SP<Aquamarine::IOutput> output, SP<Aquamarine::IBuffer> buffer);
++        ~CStagingFrame();
++        CStagingFrame(const CStagingFrame&) = delete;
++        CStagingFrame& operator=(const CStagingFrame&) = delete;
++        explicit operator bool() const { return m_ok; }
++
++      private:
++        // Non-Anland sessions are not a staging failure; only an active
++        // staging session that could not be prepared returns false.
++        bool m_ok = true;
++        void* m_scope = nullptr;
++    };
++
+     void beforeKeyboardEvent();
+     void resetTextInput();
+     SP<IKeyboard> keyboardForClient(SP<IKeyboard> keyboard, wl_client* client);

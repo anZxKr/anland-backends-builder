@@ -11,6 +11,7 @@ on:
         options:
           - niri-noforce
           - hyprland
+          - hyprland-gpu-staging
           - denial-wm
 
 env:
@@ -52,11 +53,17 @@ jobs:
           grep -nE "rpm -K|VERSION_ID" Fedora45_v5/build.sh
 
       - name: Prepare hyprland recipe
-        if: env.TARGET == 'hyprland'
+        if: env.TARGET == 'hyprland' || env.TARGET == 'hyprland-gpu-staging'
         run: |
           PATCH="$GITHUB_WORKSPACE/builder/patches/hyprland-live-target.patch"
           git -C anland apply --check "$PATCH"
           git -C anland apply "$PATCH"
+          if [[ "${TARGET}" == "hyprland-gpu-staging" ]]; then
+            STAGING_PATCH="$GITHUB_WORKSPACE/builder/patches/hyprland-anland-gpu-staging.patch"
+            git -C anland apply --check "$STAGING_PATCH"
+            git -C anland apply "$STAGING_PATCH"
+            sha256sum "$STAGING_PATCH"
+          fi
           cd anland/producers/hyprland
           cp -a Fedora44_v5 Fedora45_v5
           cp -L Fedora45_v5/sources.json Fedora45_v5/sources.json.new
