@@ -69,32 +69,24 @@ The VGEM fence bridge is part of the first working Anland presentation path. It 
 
 ### Current applied stack
 
-Applied by `.github/workflows/kwin-anland-fedora44.yml`.
+Applied by `.github/workflows/kwin-anland-gpu-staging-fedora44.yml`. The older `kwin-anland-fedora44.yml` workflow was removed.
 
 | Patch | SHA256 | Purpose |
 | --- | --- | --- |
-| `kwin-anland-surfaceless-display.patch` | `67f3614b3e8758190c7acf7a23a8ca47635e8bacb397789e15303f16276b892a` | Replace DRM/GBM `RenderDevice::open()` path with surfaceless EGL display creation. Logs display path and failures. |
-| `kwin-anland-vulkan-selection.patch` | `0316dfbfb7f561b043af97cf38892f26dd770b05c7cf5630a5cef7e97f05a134` | Stop treating missing DRM as faux/software-only; allow PanVK hardware device selection without DRM properties. |
-| `kwin-egl-context-instrumentation.patch` | `6d56dc18853a8604341255e3466b86476d62f9e4f7d83e3011ae241091c5fb80` | Log raw EGL context, makeCurrent, GL renderer/version, `checkSupported` parts and shader result. Create Anland contexts with OpenGL API consistently. Accept core desktop GL 3+ for `unpack`/`bgra` extension checks. |
-| `kwin-anland-egl-config-fallback.patch` | `d05a3770c0f74a4c06746c3562073f82cc6e47db779e68d004c972bb452dc362` | Retry failed `EGL_NO_CONFIG_KHR` context with an enumerated surfaceless config. Logs all configs and chosen config. |
-| `kwin-anland-fallback-instrumentation.patch` | `540b45a1227170a8aa0e427e1343d024f9d38d7bd7aef5ad97ecf42c8e366d5b` | Log Anland fallback reason/generation and producer `errno`, fds, fences, staging state. Applied to `anland`, not appended to `kwin.patch`. |
-| `kwin-build-stable-topdir.patch` | `60a1c0c0da1b3ed4283f49772049e19f87ac2ab9e547d1fea4b39f1c1bebfc7e` | Stable RPM topdir for ccache reuse. Applied to `anland`, not appended to `kwin.patch`. |
+| `patches/kwin/anland-surfaceless-egl.patch` | `e8b22cea4ff7dda66c294fff1f99d335b163d46c07dd46ede73ad0369928539e` | Combined KWin baseline: surfaceless EGL render device, hardware PanVK selection without DRM, desktop OpenGL context creation, surfaceless config fallback. Keeps all EGL/Vulkan logging and restores the Vulkan fix that the old config-fallback patch silently reverted. |
+| `patches/kwin/kwin-anland-fallback-instrumentation.patch` | `540b45a1227170a8aa0e427e1343d024f9d38d7bd7aef5ad97ecf42c8e366d5b` | Log Anland fallback reason/generation and producer `errno`, fds, fences, staging state. Applied to `anland`, not appended to `kwin.patch`. |
+| `patches/kwin/kwin-build-stable-topdir.patch` | `60a1c0c0da1b3ed4283f49772049e19f87ac2ab9e547d1fea4b39f1c1bebfc7e` | Stable RPM topdir for ccache reuse. Applied to `anland`, not appended to `kwin.patch`. |
+| `patches/kwin/kwin-anland-gpu-staging.patch` | `41565453b177b7d2425043c9cf9a2dbc0fbd5370080ef6999a6193b87430565e` | Anland GPU staging with native PanVK fences. Applied to `anland`, not appended to `kwin.patch`. |
 
-Combined `kwin.patch` digest from build `45646625561`:
+Combined `kwin.patch` digest, locally computed from the `d0e2769` baseline plus the combined patch (CI has not been rerun since the refactor):
 
 ```text
-94c65c19f0fdacca15f5cd6648b80d1df32068f47aa528238bd29cd68e888fc9
+737186842686f3ff51d4d78a573a81ba6be70eded74ee72b82cd28598c2f574e
 ```
 
-### GPU staging workflow
+### GPU staging notes
 
-`.github/workflows/kwin-anland-gpu-staging-fedora44.yml` is copied from the Fedora 44 workflow above. It keeps every existing KWin patch step and adds `kwin-anland-gpu-staging.patch`.
-
-```text
-kwin-anland-gpu-staging.patch sha256: 41565453b177b7d2425043c9cf9a2dbc0fbd5370080ef6999a6193b87430565e
-```
-
-The patch opts into Anland GPU staging only when the PanVK ICD already loaded by Zink exports `panvk_kbase_scoped_gpu_uncached_import`. It uses native EGL SYNC_FD export for render-done and GPU-side import/wait for the consumer release fence. It does not include the retired niri `fd = -1` no-force workaround.
+The GPU staging patch opts into Anland GPU staging only when the PanVK ICD already loaded by Zink exports `panvk_kbase_scoped_gpu_uncached_import`. It uses native EGL SYNC_FD export for render-done and GPU-side import/wait for the consumer release fence. It does not include the retired niri `fd = -1` no-force workaround.
 
 Diagnosis from `/home/ubuntu/fedora-builder/kwin1.log`:
 
@@ -116,8 +108,7 @@ Two independent defects were fixed in this revision, plus one follow-on fallback
 | --- | --- | --- |
 | `/home/ubuntu/artifacts/kwin-6.8.3-renderdevice-fallback2.patch` | `4bcc24fbee04b0193563463988a0b720808fc13f264f4e8efc54942916daac3f` | Early EGL-device enumeration attempt. Same content as `kwin-anland-gbm-device-fallback-v2.patch`. |
 | `/home/ubuntu/artifacts/kwin-anland-gbm-device-fallback-v2.patch` | `4bcc24fbee04b0193563463988a0b720808fc13f264f4e8efc54942916daac3f` | EGL device selection via `eglQueryDevicesEXT` / render-node matching. Superseded. |
-| `kwin-anland-gbm-device-fallback.patch` | `6c610460db7639b245cf224e4848f7bf77d1c1de20fc035d078e7652ad18dcdb` | Committed GBM/EGL-device fallback. Abandoned after DRI2/GBM paths remained broken. |
-| `kwin-anland-surfaceless-only.patch` | `695fde6d27b0e8afda05b994b93d2e1a69cb462a1367f9404a8e7b83ba41bbc9` | Surfaceless-only `RenderDevice::open()`. Failed with Zink pdev and DRI2 screen errors. Superseded by `kwin-anland-surfaceless-display.patch`. |
+The two local retired patch files (`kwin-anland-gbm-device-fallback.patch` and `kwin-anland-surfaceless-only.patch`) were deleted from `patches/`; their history is kept above.
 
 Do not reintroduce the old GLES restore path from `3de6ee5`. It unbound the current context and produced:
 
@@ -295,7 +286,7 @@ Local records:
 
 ```text
 /home/ubuntu/fedora-builder/patches/
-/home/ubuntu/fedora-builder/.github/workflows/kwin-anland-fedora44.yml
+/home/ubuntu/fedora-builder/.github/workflows/kwin-anland-gpu-staging-fedora44.yml
 /home/ubuntu/artifacts/kwin-first-run-45445973025-logs/0_build.txt
 /home/ubuntu/artifacts/kwin-run-45646625561/run.log
 /home/ubuntu/fresh-run.txt through /home/ubuntu/fresh-run15.txt
