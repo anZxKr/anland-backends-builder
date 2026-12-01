@@ -68,11 +68,12 @@ jobs:
 
           sp = recipe / 'sources.json'
           data = json.loads(sp.read_text())
+          data['sources']['hyprwire']['revision'] = '3e6865ce5fd9237b58f5b2ce5de18814df3baff5'
           for name in ('hyprland', 'hyprgrass'):
               f = recipe / (name + '.patch')
               data['patches'][name + '.patch'] = hashlib.sha256(f.read_bytes()).hexdigest()
           sp.write_text(json.dumps(data, indent=2) + '\n')
-          print('Lua 5.5 restored; patch checksums refreshed')
+          print('Lua 5.5 restored; hyprwire pinned to v0.3.1; patch checksums refreshed')
           PY
           sed -i "s/44/45/g" Fedora45_v5/build.sh
           sed -i "s|fedora_run rpm -K |fedora_run rpm -K --nosignature |" Fedora45_v5/build.sh

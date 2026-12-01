@@ -31,7 +31,7 @@ jobs:
           sed -i "s/44/45/g" Fedora45_v5/build.sh
           sed -i 's|fedora_run rpm -K "$file"|fedora_run rpm -K --nosignature "$file"|' Fedora45_v5/build.sh
 
-          git apply ../../../builder/patches/denial-frame-presentation.patch
+          git apply ../../../builder/patches/denial/denial-frame-presentation.patch
 
           python3 - <<'PY'
           from pathlib import Path
@@ -54,7 +54,7 @@ jobs:
           # segfaults during Flutter startup before the engine is handed off.
           dp = recipe / 'denial.patch'
           base = dp.read_text()
-          extra = Path('../../../builder/patches/denial-wm-native-client-probe.patch').read_text()
+          extra = Path('../../../builder/patches/denial/denial-wm-native-client-probe.patch').read_text()
           assert 'Anland/G52: the native client GBM/EGL probe crashes' not in base
           if dp.is_symlink():
               dp.unlink()
@@ -114,7 +114,7 @@ jobs:
           path: |
             .cache/dnf
             .cache/anland-build
-          key: fedora45-denial-wm-${{ hashFiles('anland/producers/denial/**', 'anland/common/**', 'anland/libdisplay_producer/**', 'builder/patches/denial-*.patch') }}
+          key: fedora45-denial-wm-${{ hashFiles('anland/producers/denial/**', 'anland/common/**', 'anland/libdisplay_producer/**', 'builder/patches/denial/**') }}
           restore-keys: |
             fedora45-denial-wm-
 
