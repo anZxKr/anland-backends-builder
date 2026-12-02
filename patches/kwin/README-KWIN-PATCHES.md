@@ -8,7 +8,7 @@ Claims below are tied to build IDs, commits, patch files, and raw runtime logs. 
 
 ```text
 Fedora 44 KWin build: 45646625561
-fedora-builder commit: 1a97854 "Use desktop OpenGL contexts on Anland"
+anland-backends-builder commit: 1a97854 "Use desktop OpenGL contexts on Anland"
 runtime marker: KWIN_LAUNCHER=v8
 PanVK fence env on phone: PANVK_KBASE_JM_VGEM_FENCE=1
 GL renderer: zink Vulkan 1.3(Mali-G52 MC1 (MESA_PANVK))
@@ -46,7 +46,7 @@ The logs do not print the variable value. The A/B evidence is run14 versus run15
 - No kernel, vgem, Android, or root-side changes without explicit go-ahead. The only approved kernel change remains `vgem: free fence id when signaled` / `idr_remove()`.
 - Keep `ANLAND_SCENE_INFLIGHT_MAX 1`.
 - KWin/Plasma packages stay Fedora 44 only. Do not mix Fedora 45 Plasma packages.
-- Build KWin only from `fedora-builder`. Do not rebuild Xwayland. Skip the rootfs builder.
+- Build KWin only from `anland-backends-builder`. Do not rebuild Xwayland. Skip the rootfs builder.
 - Do not exclude debuginfo from builds. Keep ccache wired into Fedora 44 KWin builds.
 - Use `/opt/panvk-anland` for the PanVK ICD. The system manifest is `/usr/share/vulkan/icd.d/99-panvk-g52.json`. Do not recheck ICD paths without new evidence.
 - Launcher changes are local and get a version suffix. `KWIN_LAUNCHER=v8` is a launcher marker, not a KWin build version.
@@ -88,7 +88,7 @@ Combined `kwin.patch` digest, locally computed from the `d0e2769` baseline plus 
 
 The GPU staging patch opts into Anland GPU staging only when the PanVK ICD already loaded by Zink exports `panvk_kbase_scoped_gpu_uncached_import`. It uses native EGL SYNC_FD export for render-done and GPU-side import/wait for the consumer release fence. It does not include the retired niri `fd = -1` no-force workaround.
 
-Diagnosis from `/home/ubuntu/fedora-builder/kwin1.log`:
+Diagnosis from `/home/ubuntu/anland-backends-builder/kwin1.log`:
 
 ```text
 498 kwin_backend_anland: failed to queue GPU wait for consumer release fence
@@ -122,22 +122,22 @@ Do not select ES2-only configs. Raw run10 showed 78 pbuffer configs and no ES2 c
 
 | Date UTC | Commit | Build | Change |
 | --- | --- | --- | --- |
-| 2026-11-24 17:12 | `06f27a3` | [45445973025](https://github.com/anZxKr/fedora-builder/actions/runs/45445973025) | Initial Fedora 44 Anland KWin workflow, no KWin source patch yet. Build succeeded. |
-| 2026-11-24 22:22 | `9144e29` | [45500380299](https://github.com/anZxKr/fedora-builder/actions/runs/45500380299) | Added EGL device fallback patch. Run cancelled. |
-| 2026-11-24 22:26 | `8f932da` | [45501000079](https://github.com/anZxKr/fedora-builder/actions/runs/45501000079) | Hardware EGL device selection in fallback. Build succeeded. |
-| 2026-11-24 23:04 | `942c6cc` | [45506845875](https://github.com/anZxKr/fedora-builder/actions/runs/45506845875) | Surfaceless EGL fallback plus ccache. Build failed on ccache trap quoting. |
-| 2026-11-24 23:07 | `9cc2f86` | [45507153423](https://github.com/anZxKr/fedora-builder/actions/runs/45507153423) | Fixed ccache trap quoting. Build succeeded. |
-| 2026-11-25 06:11 | `f0bf171` | [45558882919](https://github.com/anZxKr/fedora-builder/actions/runs/45558882919) | Surfaced-only `RenderDevice::open()` patch. Build succeeded. |
-| 2026-11-25 07:03 | `d944787` | [45565214178](https://github.com/anZxKr/fedora-builder/actions/runs/45565214178) | EGL default display for surfaceless. Build succeeded. |
-| 2026-11-25 09:05 | `df89be6` | [45582229176](https://github.com/anZxKr/fedora-builder/actions/runs/45582229176) | PanVK selection in KWin plus stable ccache topdir. Build succeeded. |
-| 2026-11-25 10:11 | `d5de631` | [45604805215](https://github.com/anZxKr/fedora-builder/actions/runs/45604805215) | Anland fallback and EGL context instrumentation. Build succeeded. |
-| 2026-11-25 13:29 | `f3bb8d1` | [45624102505](https://github.com/anZxKr/fedora-builder/actions/runs/45624102505) | First EGL context retry with chosen config. Build succeeded. |
-| 2026-11-25 13:55 | `4b5aa8b` | [45628558102](https://github.com/anZxKr/fedora-builder/actions/runs/45628558102) | Prefer pbuffer config for fallback. Build succeeded. |
-| 2026-11-25 14:13 | `811f4b8` | [45631801489](https://github.com/anZxKr/fedora-builder/actions/runs/45631801489) | Enumerate EGL configs when `chooseConfig` returns none. Build succeeded. |
-| 2026-11-25 14:31 | `9e1952e` | [45635017535](https://github.com/anZxKr/fedora-builder/actions/runs/45635017535) | Try any surfaceless config and add OpenGL context fallback. Build succeeded. |
-| 2026-11-25 14:47 | `a9837ae` | [45637978831](https://github.com/anZxKr/fedora-builder/actions/runs/45637978831) | Use OpenGL API consistently for GL-only configs. Build succeeded. |
-| 2026-11-25 15:10 | `3de6ee5` | [45642259729](https://github.com/anZxKr/fedora-builder/actions/runs/45642259729) | EGL context finalization instrumentation with GLES restore attempt. Build succeeded; runtime crashed on restore. |
-| 2026-11-25 15:34 | `1a97854` | [45646625561](https://github.com/anZxKr/fedora-builder/actions/runs/45646625561) | Uniform desktop OpenGL contexts on Anland. Current working build. Build succeeded. |
+| 2026-11-24 17:12 | `06f27a3` | [45445973025](https://github.com/anZxKr/anland-backends-builder/actions/runs/45445973025) | Initial Fedora 44 Anland KWin workflow, no KWin source patch yet. Build succeeded. |
+| 2026-11-24 22:22 | `9144e29` | [45500380299](https://github.com/anZxKr/anland-backends-builder/actions/runs/45500380299) | Added EGL device fallback patch. Run cancelled. |
+| 2026-11-24 22:26 | `8f932da` | [45501000079](https://github.com/anZxKr/anland-backends-builder/actions/runs/45501000079) | Hardware EGL device selection in fallback. Build succeeded. |
+| 2026-11-24 23:04 | `942c6cc` | [45506845875](https://github.com/anZxKr/anland-backends-builder/actions/runs/45506845875) | Surfaceless EGL fallback plus ccache. Build failed on ccache trap quoting. |
+| 2026-11-24 23:07 | `9cc2f86` | [45507153423](https://github.com/anZxKr/anland-backends-builder/actions/runs/45507153423) | Fixed ccache trap quoting. Build succeeded. |
+| 2026-11-25 06:11 | `f0bf171` | [45558882919](https://github.com/anZxKr/anland-backends-builder/actions/runs/45558882919) | Surfaced-only `RenderDevice::open()` patch. Build succeeded. |
+| 2026-11-25 07:03 | `d944787` | [45565214178](https://github.com/anZxKr/anland-backends-builder/actions/runs/45565214178) | EGL default display for surfaceless. Build succeeded. |
+| 2026-11-25 09:05 | `df89be6` | [45582229176](https://github.com/anZxKr/anland-backends-builder/actions/runs/45582229176) | PanVK selection in KWin plus stable ccache topdir. Build succeeded. |
+| 2026-11-25 10:11 | `d5de631` | [45604805215](https://github.com/anZxKr/anland-backends-builder/actions/runs/45604805215) | Anland fallback and EGL context instrumentation. Build succeeded. |
+| 2026-11-25 13:29 | `f3bb8d1` | [45624102505](https://github.com/anZxKr/anland-backends-builder/actions/runs/45624102505) | First EGL context retry with chosen config. Build succeeded. |
+| 2026-11-25 13:55 | `4b5aa8b` | [45628558102](https://github.com/anZxKr/anland-backends-builder/actions/runs/45628558102) | Prefer pbuffer config for fallback. Build succeeded. |
+| 2026-11-25 14:13 | `811f4b8` | [45631801489](https://github.com/anZxKr/anland-backends-builder/actions/runs/45631801489) | Enumerate EGL configs when `chooseConfig` returns none. Build succeeded. |
+| 2026-11-25 14:31 | `9e1952e` | [45635017535](https://github.com/anZxKr/anland-backends-builder/actions/runs/45635017535) | Try any surfaceless config and add OpenGL context fallback. Build succeeded. |
+| 2026-11-25 14:47 | `a9837ae` | [45637978831](https://github.com/anZxKr/anland-backends-builder/actions/runs/45637978831) | Use OpenGL API consistently for GL-only configs. Build succeeded. |
+| 2026-11-25 15:10 | `3de6ee5` | [45642259729](https://github.com/anZxKr/anland-backends-builder/actions/runs/45642259729) | EGL context finalization instrumentation with GLES restore attempt. Build succeeded; runtime crashed on restore. |
+| 2026-11-25 15:34 | `1a97854` | [45646625561](https://github.com/anZxKr/anland-backends-builder/actions/runs/45646625561) | Uniform desktop OpenGL contexts on Anland. Current working build. Build succeeded. |
 
 ## Runtime log index
 
@@ -285,8 +285,8 @@ The structural lag cause remains one-frame-in-flight staging: producer render an
 Local records:
 
 ```text
-/home/ubuntu/fedora-builder/patches/
-/home/ubuntu/fedora-builder/.github/workflows/kwin-anland-gpu-staging-fedora44.yml
+/home/ubuntu/anland-backends-builder/patches/
+/home/ubuntu/anland-backends-builder/.github/workflows/kwin-anland-gpu-staging-fedora44.yml
 /home/ubuntu/artifacts/kwin-first-run-45445973025-logs/0_build.txt
 /home/ubuntu/artifacts/kwin-run-45646625561/run.log
 /home/ubuntu/fresh-run.txt through /home/ubuntu/fresh-run15.txt
@@ -297,7 +297,7 @@ Local records:
 Repository history:
 
 ```text
-https://github.com/anZxKr/fedora-builder/commits/master
-https://github.com/anZxKr/fedora-builder/actions/runs/45646625561
+https://github.com/anZxKr/anland-backends-builder/commits/master
+https://github.com/anZxKr/anland-backends-builder/actions/runs/45646625561
 https://github.com/anZxKr/panvk-kbase-android/releases/tag/panvk-g52-vgem-worker-20261124
 ```
