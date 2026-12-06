@@ -395,7 +395,7 @@ index 1727afb..8e7416c 100644
  #include "anland_present.h"
  #include <EGL/egl.h>
  #include <EGL/eglext.h>
-@@ -176,8 +177,17 @@ bool CAnlandOutput::commit() {
+@@ -174,8 +175,17 @@ bool CAnlandOutput::commit() {
          m_rendering = false; m_repaint = true; return false;
      }
      int fence = pending.explicitInFence;

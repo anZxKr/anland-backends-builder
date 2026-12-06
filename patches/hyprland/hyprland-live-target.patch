@@ -34,16 +34,7 @@ index ea8d0de..1727afb 100644
  void CAnlandOutput::updateMode(bool forceNotification) {
      auto owner = m_backend.lock();
      if (!owner || !owner->m_width || !owner->m_height) return;
-@@ -90,6 +97,8 @@ void CAnlandOutput::scheduleFrame(scheduleFrameReason reason) {
-         if (!output->enabled || backend->m_lost || output->m_releaseFault || !output->m_repaint || output->m_commitID ||
-             anland_de_backend_get_writable_target(backend->m_public, &target) != 0 || !output->targetAvailable(target)) return;
-         output->m_renderTarget = target; output->m_rendering = true; output->m_repaint = false; output->needsFrame = true;
-+        if (backend->m_backend) backend->m_backend->log(AQ_LOG_DEBUG,
-+            "anland: frame event gen=" + std::to_string(target.generation) + " slot=" + std::to_string(target.index));
-         output->events.frame.emit();
-         // Rendering may be skipped for an empty damage region. Do not reserve a slot forever.
-         const bool skipped = output->m_rendering;
-@@ -141,11 +150,29 @@ bool CAnlandOutput::commit() {
+@@ -141,11 +148,29 @@ bool CAnlandOutput::commit() {
          if (enabled && m_repaint) scheduleFrame(AQ_SCHEDULE_NEEDS_FRAME);
          return true;
      }
@@ -76,7 +67,7 @@ index ea8d0de..1727afb 100644
          m_rendering = false; m_repaint = true; return false;
      }
      int fence = pending.explicitInFence;
-@@ -157,13 +184,26 @@ bool CAnlandOutput::commit() {
+@@ -157,13 +182,20 @@ bool CAnlandOutput::commit() {
      uint64_t id = 0;
      const int accepted = anland_de_backend_commit(owner->m_public, &layer, 1, &id);
      if (ownFence && fence >= 0) close(fence);
@@ -94,14 +85,7 @@ index ea8d0de..1727afb 100644
      applyEnabled(pending.enabled);
      events.commit.emit(); state->consume(snapshot);
      // A failed handoff still has a commit ID: dispatch its dropped/released outcome.
--    if (anland_de_backend_present(owner->m_public) != 0) owner->m_lost = true;
-+    const int presented = anland_de_backend_present(owner->m_public);
-+    if (owner->m_backend) owner->m_backend->log(AQ_LOG_DEBUG,
-+        "anland: commit accepted id=" + std::to_string(id) +
-+        " gen=" + std::to_string(current.generation) +
-+        " slot=" + std::to_string(current.index) +
-+        " present=" + std::to_string(presented));
-+    if (presented != 0) owner->m_lost = true;
+     if (anland_de_backend_present(owner->m_public) != 0) owner->m_lost = true;
      return true;
  }
  

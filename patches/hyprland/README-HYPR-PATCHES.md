@@ -4,10 +4,10 @@ Local patches for the Hyprland/Aquamarine Anland producer, applied sequentially 
 `.github/workflows/hyprland-anland-fedora45.yml` on top of
 `NEURAX-FX/anland` `legacy @ d0e2769f4ba2f3f6b382de0b9ee6cde60c2e678b`:
 
-1. `patches/hyprland/hyprland-live-target.patch` (`sha256: ae8d935faf200041145ff568fff9a49da0b9c716fe9c92c446db50b1fc90f165`)
-   - Refreshes the writable target live in `CAnlandAllocator::nextBuffer()` / `CAnlandOutput::refreshTarget()` and adds commit-rejection diagnostics.
+1. `patches/hyprland/hyprland-live-target.patch` (`sha256: 8c7738bfa15266536c8c0da7fa1bce7bd888bf782927d2c3df1b2adf43e2e1c8`)
+   - Refreshes the writable target live in `CAnlandAllocator::nextBuffer()` / `CAnlandOutput::refreshTarget()` and adds `AQ_LOG_ERROR` commit-rejection diagnostics (without per-frame `AQ_LOG_DEBUG` frame/commit logging).
    - Keeps upstream `exportFence()` / explicit-fence handling intact (the `fence = -1` no-force override was removed).
-2. `patches/hyprland/hyprland-anland-gpu-staging.patch` (`sha256: bdf5f8ba2f492534b041a7a39e3639d81c8ef80234a7a39e62535e220841f93`)
+2. `patches/hyprland/hyprland-anland-gpu-staging.patch` (`sha256: 470f0a187bf6419f4ac9085a81ffa044a7c411911cd88cef0a73af4995936dfc`)
    - Rebased cleanly on top of `hyprland-live-target.patch`.
    - Opts into GPU staging via `ANLAND_PANVK_ICD` (`RTLD_NOLOAD` + `panvk_kbase_scoped_gpu_uncached_import`) before session connect/reconnect in `AnlandSession.cpp`.
    - Resolves `eglCreateSyncKHR` / `eglDestroySyncKHR` via `eglGetProcAddress` in `AnlandGpuStaging.hpp` (fixing the direct-symbol compile failure from CI run `46635216050`) and takes explicit `fd >= 0` ownership so failed waits never double-close `fd`.
