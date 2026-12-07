@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          repository: NEURAX-FX/anland
+          repository: SuperTurtleDev/anland
           ref: legacy
           path: anland
 
@@ -43,29 +43,25 @@ jobs:
             .cache/dnf
             .cache/anland-build
             .cache/ccache
-          key: fedora44-kwin-gl-${{ hashFiles('anland/producers/kde/**', 'anland/common/**', 'anland/libdisplay_producer/**', 'builder/patches/kwin-gl/anland-surfaceless-egl.patch', 'builder/patches/kwin-gl/kwin-anland-fallback-instrumentation.patch', 'builder/patches/kwin-gl/kwin-build-stable-topdir.patch', 'builder/patches/kwin-gl/kwin-anland-gpu-staging.patch') }}
+          key: fedora44-kwin-gl-${{ hashFiles('anland/producers/kde/**', 'anland/common/**', 'anland/libdisplay_producer/**', 'builder/patches/kwin-gl/anland-surfaceless-egl.patch', 'builder/patches/kwin-gl/kwin-build-stable-topdir.patch') }}
           restore-keys: |
             fedora44-kwin-gl-
             fedora44-kwin-gpu-staging-
             fedora44-kwin-
 
       - name: Prepare cache directories
-        run: mkdir -p .cache/dnf .cache/anland-build .cache/ccache
+        run: |
+          mkdir -p .cache/dnf .cache/anland-build .cache/ccache
+          rm -rf .cache/anland-build/anland-fedora44-rpmbuild/kwin
 
-      - name: Add surfaceless EGL and GL client baseline to KWin patch
+      - name: Add minimal surfaceless EGL fallback to KWin patch
         run: cat builder/patches/kwin-gl/anland-surfaceless-egl.patch >> anland/producers/kde/Fedora44_v5/kwin.patch
-
-      - name: Add Anland fallback instrumentation
-        run: patch -p1 -d anland < builder/patches/kwin-gl/kwin-anland-fallback-instrumentation.patch
 
       - name: Stabilize KWin RPM topdir for ccache
         run: patch -p1 -d anland < builder/patches/kwin-gl/kwin-build-stable-topdir.patch
 
-      - name: Add KWin GL GPU staging patch
-        run: patch -p1 -d anland < builder/patches/kwin-gl/kwin-anland-gpu-staging.patch
-
       - name: Show KWin patch digests
-        run: sha256sum builder/patches/kwin-gl/anland-surfaceless-egl.patch builder/patches/kwin-gl/kwin-anland-fallback-instrumentation.patch builder/patches/kwin-gl/kwin-build-stable-topdir.patch builder/patches/kwin-gl/kwin-anland-gpu-staging.patch anland/producers/kde/Fedora44_v5/kwin.patch
+        run: sha256sum builder/patches/kwin-gl/anland-surfaceless-egl.patch builder/patches/kwin-gl/kwin-build-stable-topdir.patch anland/producers/kde/Fedora44_v5/kwin.patch
 
       - name: Install podman
         run: sudo apt-get update && sudo apt-get install -y podman curl
@@ -105,7 +101,6 @@ jobs:
               chmod 755 /usr/local/bin/dnf
               DIR=/work/producers/kde/Fedora44_v5
               test -d "$DIR"
-              test ! -e /work/producers/kde/Fedora45_v5
               # Upstream recipe verifies locally built RPM signatures. CI builds
               # produce unsigned RPMs, so check digests only.
               sed -i "s|rpm -K |rpm -K --nosignature |g" "$DIR/build.sh"

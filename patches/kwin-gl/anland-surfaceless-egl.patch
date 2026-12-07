@@ -1,7 +1,5 @@
-diff --git a/src/core/renderdevice.cpp b/src/core/renderdevice.cpp
-index 3412a87..770bd97 100644
---- a/src/core/renderdevice.cpp
-+++ b/src/core/renderdevice.cpp
+--- a/src/core/renderdevice.cpp	2026-12-07 17:40:45.868320835 +0530
++++ b/src/core/renderdevice.cpp	2026-12-07 17:40:45.868379005 +0530
 @@ -21,6 +21,7 @@
  #include "vulkan/vulkan_logging.h"
  
@@ -10,484 +8,51 @@ index 3412a87..770bd97 100644
  #include <vulkan/vulkan_raii.hpp>
  #if __has_include(<sys/sysmacros.h>)
  #include <sys/sysmacros.h>
-@@ -139,6 +140,21 @@ EglDisplay *RenderDevice::eglDisplay() const
-     return m_display.get();
- }
+@@ -340,7 +341,7 @@
  
-+static std::shared_ptr<EglContext> createEglContextWithConfigFallback(EglDisplay *display, EGLConfig config, const std::shared_ptr<EglContext> &share)
-+{
-+    auto ret = EglContext::create(display, config, share);
-+    if (ret || config != EGL_NO_CONFIG_KHR || !display) {
-+        return ret;
-+    }
-+
-+    config = display->chooseSurfacelessConfig();
-+    if (config == EGL_NO_CONFIG_KHR) {
-+        return nullptr;
-+    }
-+    qCWarning(KWIN_CORE, "Anland EGL no-config context failed; retrying with config %p", static_cast<void *>(config));
-+    return EglContext::create(display, config, share);
-+}
-+
- std::shared_ptr<EglContext> RenderDevice::eglContext()
+ void RenderDevice::createVulkanDevice()
  {
-     auto ret = m_eglContext.lock();
-@@ -147,12 +163,12 @@ std::shared_ptr<EglContext> RenderDevice::eglContext()
-         if (!share) {
-             return nullptr;
-         }
--        ret = EglContext::create(m_display.get(), EGL_NO_CONFIG_KHR, share);
-+        ret = createEglContextWithConfigFallback(m_display.get(), share->config(), share);
-         if (!ret) {
-             Q_EMIT resetDetected();
-             return nullptr;
-         }
-         connect(ret.get(), &EglContext::resetDetected, this, &RenderDevice::resetDetected);
-         m_eglContext = ret;
+-    if (!*m_vulkanInstance) {
++    if (!*m_vulkanInstance || (!m_device && m_display && !m_display->isSoftwareRenderer())) {
+         return;
      }
-     return ret;
-@@ -157,7 +173,7 @@ std::shared_ptr<EglContext> RenderDevice::eglShareContext()
- {
-     auto ret = m_shareContext.lock();
-     if (!ret || ret->isFailed()) {
--        ret = EglContext::create(m_display.get(), EGL_NO_CONFIG_KHR, nullptr);
-+        ret = createEglContextWithConfigFallback(m_display.get(), EGL_NO_CONFIG_KHR, nullptr);
-         m_shareContext = ret;
-     }
-     return ret;
-@@ -195,11 +211,15 @@ static std::unique_ptr<VulkanDevice> openVulkanDevice(const vk::raii::Instance &
-         return nullptr;
-     }
-     // with faux devices like vkms and vgem, we can only do software rendering
--    const bool needsSoftwareDevice = !drm || drm->busType() == DRM_BUS_FAUX;
-+    const bool needsSoftwareDevice = drm && drm->busType() == DRM_BUS_FAUX;
-+    qCDebug(KWIN_VULKAN, "Anland Vulkan select: drm=%p needsSoftware=%d path=%s",
-+            static_cast<const void *>(drm), needsSoftwareDevice, qPrintable(path));
-     for (const vk::raii::PhysicalDevice &physicalDevice : physicalDevices) {
-         const auto basicProperties = physicalDevice.getProperties2();
-         const bool isSoftwareDevice = basicProperties.properties.deviceType == vk::PhysicalDeviceType::eCpu;
-         const char *deviceName = basicProperties.properties.deviceName.data();
-+        qCDebug(KWIN_VULKAN, "Anland Vulkan candidate: %s cpu=%d type=%d", deviceName, isSoftwareDevice,
-+                static_cast<int>(basicProperties.properties.deviceType));
-         if (isSoftwareDevice != needsSoftwareDevice) {
-             continue;
-         }
-@@ -234,7 +254,7 @@ static std::unique_ptr<VulkanDevice> openVulkanDevice(const vk::raii::Instance &
-             continue;
-         }
- 
--        if (!isSoftwareDevice) {
-+        if (!isSoftwareDevice && drm) {
-             const auto propertiesChain = physicalDevice.getProperties2<vk::PhysicalDeviceProperties2, vk::PhysicalDeviceDrmPropertiesEXT>();
-             const auto &drmProps = propertiesChain.get<vk::PhysicalDeviceDrmPropertiesEXT>();
-             if (!drmProps.hasRender) {
-@@ -355,17 +375,40 @@ bool RenderDevice::isInReset() const
+     m_vulkanDevice = openVulkanDevice(m_vulkanInstance, m_device.get(), m_path);
+@@ -355,17 +356,30 @@
      return m_inReset;
  }
  
--std::unique_ptr<RenderDevice> RenderDevice::open(const QString &path, int authenticatedFd)
 +#ifndef EGL_PLATFORM_SURFACELESS_MESA
 +#define EGL_PLATFORM_SURFACELESS_MESA 0x31DD
 +#endif
 +
-+static std::unique_ptr<RenderDevice> createSurfacelessRenderDevice(dev_t deviceId)
+ std::unique_ptr<RenderDevice> RenderDevice::open(const QString &path, int authenticatedFd)
  {
--    auto drmDevice = DrmDevice::openWithAuthentication(path, authenticatedFd);
+     auto drmDevice = DrmDevice::openWithAuthentication(path, authenticatedFd);
 -    if (!drmDevice) {
--        return nullptr;
-+    qputenv("EGL_PLATFORM", "surfaceless");
-+    const char *clientExtensions = eglQueryString(EGL_NO_DISPLAY, EGL_EXTENSIONS);
-+    qCDebug(KWIN_CORE, "Anland EGL client extensions: %s", clientExtensions ? clientExtensions : "(null)");
-+
-+    auto display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
-+    qCDebug(KWIN_CORE, "Anland surfaceless EGL display from eglGetDisplay: %p", display);
-+    auto eglDisplay = EglDisplay::create(display, nullptr);
-+    if (!eglDisplay) {
-+        qCWarning(KWIN_CORE, "eglGetDisplay surfaceless failed (0x%x); trying EGL_PLATFORM_SURFACELESS_MESA", eglGetError());
-+        display = eglGetPlatformDisplayEXT(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, nullptr);
-+        qCDebug(KWIN_CORE, "Anland surfaceless EGL display from eglGetPlatformDisplayEXT: %p", display);
-+        eglDisplay = EglDisplay::create(display, nullptr);
-     }
--    auto eglDisplay = EglDisplay::create(eglGetPlatformDisplayEXT(EGL_PLATFORM_GBM_KHR, drmDevice->gbmDevice(), nullptr), drmDevice.get());
-     if (!eglDisplay) {
-+        qCWarning(KWIN_CORE, "Anland surfaceless EGL display creation failed (0x%x)", eglGetError());
-+        return nullptr;
++    if (drmDevice) {
++        if (auto eglDisplay = EglDisplay::create(eglGetPlatformDisplayEXT(EGL_PLATFORM_GBM_KHR, drmDevice->gbmDevice(), nullptr), drmDevice.get())) {
++            return std::make_unique<RenderDevice>(std::move(drmDevice), std::move(eglDisplay));
++        }
 +    }
-+    return std::make_unique<RenderDevice>(std::make_unique<UDmabufAllocator>(), std::move(eglDisplay), deviceId);
-+}
 +
-+std::unique_ptr<RenderDevice> RenderDevice::open(const QString &path, int authenticatedFd)
-+{
-+    Q_UNUSED(authenticatedFd);
++    // Native GL drivers without GBM (e.g. Panfrost on Android kbase) use
++    // EGL_PLATFORM_SURFACELESS_MESA while preserving the node's dev_t.
 +    struct stat st;
 +    if (stat(qPrintable(path), &st) != 0) {
          return nullptr;
      }
+-    auto eglDisplay = EglDisplay::create(eglGetPlatformDisplayEXT(EGL_PLATFORM_GBM_KHR, drmDevice->gbmDevice(), nullptr), drmDevice.get());
++    auto eglDisplay = EglDisplay::create(eglGetPlatformDisplayEXT(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, nullptr), nullptr);
+     if (!eglDisplay) {
+         return nullptr;
+     }
 -    return std::make_unique<RenderDevice>(std::move(drmDevice), std::move(eglDisplay));
-+    return createSurfacelessRenderDevice(st.st_rdev);
++    return std::make_unique<RenderDevice>(std::make_unique<UDmabufAllocator>(), std::move(eglDisplay), st.st_rdev);
  }
  
  std::unique_ptr<RenderDevice> RenderDevice::createSoftwareDevice(dev_t deviceId)
-diff --git a/src/opengl/eglcontext.cpp b/src/opengl/eglcontext.cpp
-index b48068c..c36b4a1 100644
---- a/src/opengl/eglcontext.cpp
-+++ b/src/opengl/eglcontext.cpp
-@@ -23,8 +23,19 @@
- #include "utils/common.h"
- 
- #include <QOpenGLContext>
-+#include <QString>
- #include <drm_fourcc.h>
- 
-+#ifndef EGL_CONTEXT_MAJOR_VERSION_KHR
-+#define EGL_CONTEXT_MAJOR_VERSION_KHR 0x3098
-+#endif
-+#ifndef EGL_CONTEXT_MINOR_VERSION_KHR
-+#define EGL_CONTEXT_MINOR_VERSION_KHR 0x30FB
-+#endif
-+#ifndef EGL_OPENGL_ES3_BIT
-+#define EGL_OPENGL_ES3_BIT 0x0040
-+#endif
-+
- namespace KWin
- {
- 
-@@ -33,16 +44,33 @@ EglContext *EglContext::s_currentContext = nullptr;
- std::shared_ptr<EglContext> EglContext::create(EglDisplay *display, EGLConfig config, const std::shared_ptr<EglContext> &shareContext)
- {
-     auto handle = createContext(display, config, shareContext ? shareContext->handle() : EGL_NO_CONTEXT);
-+    qCWarning(KWIN_OPENGL).nospace() << "Anland EGL raw context=" << static_cast<void *>(handle)
-+                                     << " config=" << static_cast<void *>(config);
-     if (!handle) {
-         return nullptr;
-     }
-     if (!eglMakeCurrent(display->handle(), EGL_NO_SURFACE, EGL_NO_SURFACE, handle)) {
-+        qCWarning(KWIN_OPENGL).nospace() << "Anland EGL makeCurrent failed error="
-+                                         << getEglErrorString();
-         eglDestroyContext(display->handle(), handle);
-         return nullptr;
-     }
-+    qCWarning(KWIN_OPENGL).nospace() << "Anland EGL makeCurrent succeeded context="
-+                                     << static_cast<void *>(handle);
-     auto ret = std::make_shared<EglContext>(display, config, handle, shareContext);
-     s_currentContext = ret.get();
--    if (!ret->checkSupported()) {
-+    qCWarning(KWIN_OPENGL).nospace() << "Anland EGL context info version=\""
-+                                     << QString::fromUtf8(ret->openglVersionString().data(), ret->openglVersionString().size())
-+                                     << "\" renderer=\""
-+                                     << QString::fromUtf8(ret->renderer().data(), ret->renderer().size())
-+                                     << "\" vendor=\""
-+                                     << QString::fromUtf8(ret->vendor().data(), ret->vendor().size())
-+                                     << "\" glsl=\""
-+                                     << QString::fromUtf8(ret->glslVersionString().data(), ret->glslVersionString().size())
-+                                     << "\"";
-+    const bool supported = ret->checkSupported();
-+    qCWarning(KWIN_OPENGL).nospace() << "Anland EGL checkSupported=" << supported;
-+    if (!supported) {
-         return nullptr;
-     }
-     return ret;
-@@ -175,84 +203,38 @@ bool EglContext::isValid() const
- 
- ::EGLContext EglContext::createContext(EglDisplay *display, EGLConfig config, ::EGLContext sharedContext)
- {
--    // Creating a Vulkan instance can change the current EGL API,
--    // so we must always call this explicitly right before creating
--    // the context, or the wrong API may be chosen
--    if (eglBindAPI(EGL_OPENGL_ES_API) == EGL_FALSE) {
--        qCCritical(KWIN_OPENGL, "Couldn't bind EGL API!");
--        return nullptr;
-+    EGLint renderable = 0;
-+    if (config != EGL_NO_CONFIG_KHR) {
-+        eglGetConfigAttrib(display->handle(), config, EGL_RENDERABLE_TYPE, &renderable);
-     }
--
--    const bool haveRobustness = display->hasExtension(QByteArrayLiteral("EGL_EXT_create_context_robustness"));
--    const bool haveCreateContext = display->hasExtension(QByteArrayLiteral("EGL_KHR_create_context"));
--    const bool haveContextPriority = display->hasExtension(QByteArrayLiteral("EGL_IMG_context_priority"));
--    const bool haveRealtimePriority = display->hasExtension(QByteArrayLiteral("EGL_NV_context_priority_realtime"));
--    const bool haveResetOnVideoMemoryPurge = display->hasExtension(QByteArrayLiteral("EGL_NV_robustness_video_memory_purge"));
--
--    std::vector<std::unique_ptr<AbstractOpenGLContextAttributeBuilder>> candidates;
--    if (haveCreateContext && haveRobustness && haveContextPriority && haveResetOnVideoMemoryPurge) {
--        if (haveRealtimePriority) {
--            auto glesRobustPriority = std::make_unique<EglOpenGLESContextAttributeBuilder>();
--            glesRobustPriority->setResetOnVideoMemoryPurge(true);
--            glesRobustPriority->setVersion(2);
--            glesRobustPriority->setRobust(true);
--            glesRobustPriority->setRealTimePriority(true);
--            candidates.push_back(std::move(glesRobustPriority));
--        }
--        auto glesRobustPriority = std::make_unique<EglOpenGLESContextAttributeBuilder>();
--        glesRobustPriority->setResetOnVideoMemoryPurge(true);
--        glesRobustPriority->setVersion(2);
--        glesRobustPriority->setRobust(true);
--        glesRobustPriority->setHighPriority(true);
--        candidates.push_back(std::move(glesRobustPriority));
--    }
--
--    if (haveCreateContext && haveRobustness && haveContextPriority) {
--        if (haveRealtimePriority) {
--            auto glesRobustPriority = std::make_unique<EglOpenGLESContextAttributeBuilder>();
--            glesRobustPriority->setVersion(2);
--            glesRobustPriority->setRobust(true);
--            glesRobustPriority->setRealTimePriority(true);
--            candidates.push_back(std::move(glesRobustPriority));
--        }
--        auto glesRobustPriority = std::make_unique<EglOpenGLESContextAttributeBuilder>();
--        glesRobustPriority->setVersion(2);
--        glesRobustPriority->setRobust(true);
--        glesRobustPriority->setHighPriority(true);
--        candidates.push_back(std::move(glesRobustPriority));
--    }
--    if (haveCreateContext && haveRobustness) {
--        auto glesRobust = std::make_unique<EglOpenGLESContextAttributeBuilder>();
--        glesRobust->setVersion(2);
--        glesRobust->setRobust(true);
--        candidates.push_back(std::move(glesRobust));
-+    qCWarning(KWIN_OPENGL).nospace() << "Anland EGL using OpenGL API for config="
-+                                     << static_cast<void *>(config)
-+                                     << " renderable=0x" << QString::number(renderable, 16)
-+                                     << " shared=" << static_cast<void *>(sharedContext);
-+    if (eglBindAPI(EGL_OPENGL_API) == EGL_FALSE) {
-+        qCCritical(KWIN_OPENGL).nospace() << "Couldn't bind OpenGL EGL API error="
-+                                          << getEglErrorString();
-+        return nullptr;
-     }
--    if (haveContextPriority) {
--        if (haveRealtimePriority) {
--            auto glesPriority = std::make_unique<EglOpenGLESContextAttributeBuilder>();
--            glesPriority->setVersion(2);
--            glesPriority->setRealTimePriority(true);
--            candidates.push_back(std::move(glesPriority));
--        }
--        auto glesPriority = std::make_unique<EglOpenGLESContextAttributeBuilder>();
--        glesPriority->setVersion(2);
--        glesPriority->setHighPriority(true);
--        candidates.push_back(std::move(glesPriority));
-+    const EGLint attributes[] = {
-+        EGL_CONTEXT_MAJOR_VERSION_KHR, 2,
-+        EGL_CONTEXT_MINOR_VERSION_KHR, 0,
-+        EGL_NONE,
-+    };
-+    ::EGLContext ctx = eglCreateContext(display->handle(), config, sharedContext, attributes);
-+    if (!ctx && sharedContext != EGL_NO_CONTEXT) {
-+        qCWarning(KWIN_OPENGL) << "Anland EGL OpenGL context retrying without share context";
-+        ctx = eglCreateContext(display->handle(), config, EGL_NO_CONTEXT, attributes);
-     }
--    auto gles = std::make_unique<EglOpenGLESContextAttributeBuilder>();
--    gles->setVersion(2);
--    candidates.push_back(std::move(gles));
--
--    for (const auto &candidate : candidates) {
--        const auto attribs = candidate->build();
--        ::EGLContext ctx = eglCreateContext(display->handle(), config, sharedContext, attribs.data());
--        if (ctx != EGL_NO_CONTEXT) {
--            qCDebug(KWIN_OPENGL) << "Created EGL context with attributes:" << candidate.get();
--            return ctx;
--        }
-+    if (ctx == EGL_NO_CONTEXT) {
-+        qCWarning(KWIN_OPENGL).nospace() << "Anland EGL OpenGL context failed error="
-+                                         << getEglErrorString();
-+        return nullptr;
-     }
--    qCCritical(KWIN_OPENGL) << "Create Context failed" << getEglErrorString();
--    return EGL_NO_CONTEXT;
-+    qCWarning(KWIN_OPENGL).nospace() << "Anland EGL OpenGL context created with config="
-+                                     << static_cast<void *>(config)
-+                                     << " context=" << static_cast<void *>(ctx);
-+    return ctx;
- }
- 
- std::shared_ptr<GLTexture> EglContext::importDmaBufAsTexture(const DmaBufAttributes &attributes) const
-@@ -406,16 +388,23 @@ GLPlatform *EglContext::glPlatform() const
- 
- bool EglContext::checkSupported() const
- {
--    const bool supports3DTextures = hasVersion(Version(3, 0)) || hasOpenglExtension("GL_OES_texture_3D");
--    const bool supportsUnpack = hasOpenglExtension(QByteArrayLiteral("GL_EXT_unpack_subimage"));
--    const bool supportsBGRADownload = hasOpenglExtension(QByteArrayLiteral("GL_EXT_read_format_bgra"));
-+    const bool coreGl3 = hasVersion(Version(3, 0));
-+    const bool supports3DTextures = coreGl3 || hasOpenglExtension("GL_OES_texture_3D");
-+    const bool supportsUnpack = hasOpenglExtension(QByteArrayLiteral("GL_EXT_unpack_subimage")) || coreGl3;
-+    const bool supportsBGRADownload = hasOpenglExtension(QByteArrayLiteral("GL_EXT_read_format_bgra")) || coreGl3;
-+    qCWarning(KWIN_OPENGL).nospace() << "Anland EGL checkSupported parts 3d=" << supports3DTextures
-+                                     << " unpack=" << supportsUnpack
-+                                     << " bgra=" << supportsBGRADownload
-+                                     << " coreGl3=" << coreGl3;
- 
-     if (!supports3DTextures || !supportsUnpack || !supportsBGRADownload) {
-         return false;
-     }
-     // some old hardware only supports very limited shaders. To prevent the shaders KWin uses later on from not working,
-     // test a reasonably complex one here and bail out early if it doesn't work
--    return m_shaderManager->shader(ShaderTrait::MapTexture | ShaderTrait::TransformColorspace | ShaderTrait::AdjustSaturation | ShaderTrait::Modulate);
-+    const bool shaderSupported = m_shaderManager->shader(ShaderTrait::MapTexture | ShaderTrait::TransformColorspace | ShaderTrait::AdjustSaturation | ShaderTrait::Modulate);
-+    qCWarning(KWIN_OPENGL).nospace() << "Anland EGL checkSupported shader=" << shaderSupported;
-+    return shaderSupported;
- }
- 
- QSet<QByteArray> EglContext::openglExtensions() const
-diff --git a/src/opengl/egldisplay.cpp b/src/opengl/egldisplay.cpp
-index 7922db9..5fb7959 100644
---- a/src/opengl/egldisplay.cpp
-+++ b/src/opengl/egldisplay.cpp
-@@ -17,6 +17,7 @@
- #include "utils/envvar.h"
- 
- #include <QOpenGLContext>
-+#include <QString>
- #include <drm_fourcc.h>
- 
- #ifndef EGL_DRM_RENDER_NODE_FILE_EXT
-@@ -29,6 +30,9 @@
- #define EGL_DEVICE_TYPE_DISCRETE_GPU_EXT 0x3593
- #define EGL_DEVICE_TYPE_CPU_EXT 0x3594
- #endif
-+#ifndef EGL_OPENGL_ES3_BIT
-+#define EGL_OPENGL_ES3_BIT 0x0040
-+#endif
- 
- namespace KWin
- {
-@@ -179,6 +183,107 @@ QList<QByteArray> EglDisplay::extensions() const
-     return m_handle;
- }
- 
-+EGLConfig EglDisplay::chooseSurfacelessConfig() const
-+{
-+    EGLint total = 0;
-+    eglGetConfigs(m_handle, nullptr, 0, &total);
-+    qCWarning(KWIN_OPENGL).nospace() << "Anland EGL configs total=" << total;
-+
-+    QList<EGLConfig> configs;
-+    configs.resize(total);
-+    EGLint count = 0;
-+    if (eglGetConfigs(m_handle, configs.data(), total, &count) != EGL_TRUE || count < 1) {
-+        qCWarning(KWIN_OPENGL).nospace() << "Anland EGL getConfigs failed error=" << getEglErrorString()
-+                                         << " count=" << count;
-+        return EGL_NO_CONFIG_KHR;
-+    }
-+    configs.resize(count);
-+
-+    int es3Count = 0;
-+    int es2Count = 0;
-+    int glCount = 0;
-+    int pbufferCount = 0;
-+    EGLConfig es3Config = EGL_NO_CONFIG_KHR;
-+    EGLConfig es2Config = EGL_NO_CONFIG_KHR;
-+    EGLConfig glConfig = EGL_NO_CONFIG_KHR;
-+    EGLConfig es3PbufferConfig = EGL_NO_CONFIG_KHR;
-+    EGLConfig es2PbufferConfig = EGL_NO_CONFIG_KHR;
-+    EGLConfig glPbufferConfig = EGL_NO_CONFIG_KHR;
-+    for (int i = 0; i < configs.size(); ++i) {
-+        const EGLConfig config = configs[i];
-+        EGLint surface = 0;
-+        EGLint renderable = 0;
-+        eglGetConfigAttrib(m_handle, config, EGL_SURFACE_TYPE, &surface);
-+        eglGetConfigAttrib(m_handle, config, EGL_RENDERABLE_TYPE, &renderable);
-+        const bool hasEs3 = (renderable & EGL_OPENGL_ES3_BIT) != 0;
-+        const bool hasEs2 = (renderable & EGL_OPENGL_ES2_BIT) != 0;
-+        const bool hasGl = (renderable & EGL_OPENGL_BIT) != 0;
-+        const bool hasPbuffer = (surface & EGL_PBUFFER_BIT) != 0;
-+        if (hasEs3) {
-+            ++es3Count;
-+            if (es3Config == EGL_NO_CONFIG_KHR) {
-+                es3Config = config;
-+            }
-+        }
-+        if (hasEs2) {
-+            ++es2Count;
-+            if (es2Config == EGL_NO_CONFIG_KHR) {
-+                es2Config = config;
-+            }
-+        }
-+        if (hasGl) {
-+            ++glCount;
-+            if (glConfig == EGL_NO_CONFIG_KHR) {
-+                glConfig = config;
-+            }
-+        }
-+        if (hasPbuffer) {
-+            ++pbufferCount;
-+            if (hasEs3 && es3PbufferConfig == EGL_NO_CONFIG_KHR) {
-+                es3PbufferConfig = config;
-+            }
-+            if (hasEs2 && es2PbufferConfig == EGL_NO_CONFIG_KHR) {
-+                es2PbufferConfig = config;
-+            }
-+            if (hasGl && glPbufferConfig == EGL_NO_CONFIG_KHR) {
-+                glPbufferConfig = config;
-+            }
-+        }
-+        if (i < 8) {
-+            qCWarning(KWIN_OPENGL).nospace() << "Anland EGL config index=" << i
-+                                              << " config=" << static_cast<void *>(config)
-+                                              << " surface=0x" << QString::number(surface, 16)
-+                                              << " renderable=0x" << QString::number(renderable, 16);
-+        }
-+    }
-+    qCWarning(KWIN_OPENGL).nospace() << "Anland EGL config summary total=" << count
-+                                      << " es3=" << es3Count
-+                                      << " es2=" << es2Count
-+                                      << " gl=" << glCount
-+                                      << " pbuffer=" << pbufferCount;
-+
-+    EGLConfig chosen = EGL_NO_CONFIG_KHR;
-+    if (es3PbufferConfig != EGL_NO_CONFIG_KHR) {
-+        chosen = es3PbufferConfig;
-+    } else if (es2PbufferConfig != EGL_NO_CONFIG_KHR) {
-+        chosen = es2PbufferConfig;
-+    } else if (glPbufferConfig != EGL_NO_CONFIG_KHR) {
-+        chosen = glPbufferConfig;
-+    } else if (es3Config != EGL_NO_CONFIG_KHR) {
-+        chosen = es3Config;
-+    } else if (es2Config != EGL_NO_CONFIG_KHR) {
-+        chosen = es2Config;
-+    } else if (glConfig != EGL_NO_CONFIG_KHR) {
-+        chosen = glConfig;
-+    }
-+    if (chosen == EGL_NO_CONFIG_KHR) {
-+        qCWarning(KWIN_OPENGL) << "Anland EGL found no usable config";
-+        return EGL_NO_CONFIG_KHR;
-+    }
-+    qCWarning(KWIN_OPENGL).nospace() << "Anland EGL chose enumerated config=" << static_cast<void *>(chosen);
-+    return chosen;
-+}
-+
- bool EglDisplay::hasExtension(const QByteArray &name) const
- {
-     return m_extensions.contains(name);
-diff --git a/src/opengl/egldisplay.h b/src/opengl/egldisplay.h
-index cdfcbbd..af3a2fd 100644
---- a/src/opengl/egldisplay.h
-+++ b/src/opengl/egldisplay.h
-@@ -38,6 +38,7 @@ public:
- 
-     QList<QByteArray> extensions() const;
-     ::EGLDisplay handle() const;
-+    EGLConfig chooseSurfacelessConfig() const;
-     bool hasExtension(const QByteArray &name) const;
- 
-     QString renderNode() const;
-diff --git a/src/plugins/qpa/integration.cpp b/src/plugins/qpa/integration.cpp
-index 9ca366a..034f6cf 100644
---- a/src/plugins/qpa/integration.cpp
-+++ b/src/plugins/qpa/integration.cpp
-@@ -203,7 +203,9 @@ void Integration::handleWorkspaceCreated()
- void Integration::updateEglContext() const
- {
-     if (RenderDevice *device = Compositor::self()->primaryDevice()) {
--        m_eglContext = EglContext::create(device->eglDisplay(), EGL_NO_CONFIG_KHR, device->eglShareContext());
-+        const auto share = device->eglShareContext();
-+        const EGLConfig config = share ? share->config() : EGL_NO_CONFIG_KHR;
-+        m_eglContext = EglContext::create(device->eglDisplay(), config, share);
-     }
- }
- 
-diff --git a/src/opengl/eglbackend.cpp b/src/opengl/eglbackend.cpp
---- a/src/opengl/eglbackend.cpp
-+++ b/src/opengl/eglbackend.cpp
+--- a/src/opengl/eglbackend.cpp	2026-12-07 17:40:45.868467348 +0530
++++ b/src/opengl/eglbackend.cpp	2026-12-07 17:40:45.868500433 +0530
 @@ -212,11 +212,14 @@
  
      m_clientExtensions = clientExtensionsString.split(' ');
