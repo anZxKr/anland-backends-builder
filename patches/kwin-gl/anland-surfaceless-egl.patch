@@ -1,5 +1,24 @@
---- a/src/core/renderdevice.cpp	2026-12-07 17:40:45.868320835 +0530
-+++ b/src/core/renderdevice.cpp	2026-12-07 17:40:45.868379005 +0530
+diff --git a/src/core/gpumanager.cpp b/src/core/gpumanager.cpp
+index d70a3a2..1a4e4eb 100644
+--- a/src/core/gpumanager.cpp
++++ b/src/core/gpumanager.cpp
+@@ -166,6 +166,12 @@ void GpuManager::updateCompatibilityMap()
+         }
+     }
+     drmFreeDevices(devices.data(), devices.size());
++
++    for (const auto &renderDevice : m_renderDevices) {
++        if (!renderDevice->drmDevice() && !renderDevice->eglDisplay()->isSoftwareRenderer()) {
++            m_compatibleDeviceMap.insert(renderDevice->deviceId(), renderDevice.get());
++        }
++    }
+ }
+ 
+ RenderDevice *GpuManager::findCompatibleRenderDevice(drmDevicePtr device) const
+diff --git a/src/core/renderdevice.cpp b/src/core/renderdevice.cpp
+index 3412a87..23a9834 100644
+--- a/src/core/renderdevice.cpp
++++ b/src/core/renderdevice.cpp
 @@ -21,6 +21,7 @@
  #include "vulkan/vulkan_logging.h"
  
@@ -8,7 +27,7 @@
  #include <vulkan/vulkan_raii.hpp>
  #if __has_include(<sys/sysmacros.h>)
  #include <sys/sysmacros.h>
-@@ -340,7 +341,7 @@
+@@ -340,7 +341,7 @@ void RenderDevice::handleVulkanDeviceLoss()
  
  void RenderDevice::createVulkanDevice()
  {
@@ -17,7 +36,7 @@
          return;
      }
      m_vulkanDevice = openVulkanDevice(m_vulkanInstance, m_device.get(), m_path);
-@@ -355,17 +356,30 @@
+@@ -355,17 +356,30 @@ bool RenderDevice::isInReset() const
      return m_inReset;
  }
  
@@ -47,13 +66,229 @@
          return nullptr;
      }
 -    return std::make_unique<RenderDevice>(std::move(drmDevice), std::move(eglDisplay));
-+    return std::make_unique<RenderDevice>(std::make_unique<UDmabufAllocator>(), std::move(eglDisplay), st.st_rdev);
++    return std::make_unique<RenderDevice>(std::make_unique<UDmabufAllocator>(st.st_rdev), std::move(eglDisplay), st.st_rdev);
  }
  
  std::unique_ptr<RenderDevice> RenderDevice::createSoftwareDevice(dev_t deviceId)
---- a/src/opengl/eglbackend.cpp	2026-12-07 17:40:45.868467348 +0530
-+++ b/src/opengl/eglbackend.cpp	2026-12-07 17:40:45.868500433 +0530
-@@ -212,11 +212,14 @@
+diff --git a/src/core/udmabufallocator.cpp b/src/core/udmabufallocator.cpp
+index c64d3f9..a2ece9b 100644
+--- a/src/core/udmabufallocator.cpp
++++ b/src/core/udmabufallocator.cpp
+@@ -9,6 +9,7 @@
+ #include "utils/common.h"
+ #include "utils/memorymap.h"
+ 
++#include <cstdint>
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <sys/ioctl.h>
+@@ -57,6 +58,7 @@ UdmabufGraphicsBuffer::UdmabufGraphicsBuffer(DmaBufAttributes &&attributes, Memo
+ 
+ GraphicsBuffer::Map UdmabufGraphicsBuffer::map(MapFlags flags)
+ {
++    m_mapCount++;
+ #if defined(Q_OS_LINUX)
+     if (m_mapCount == 1) {
+         struct dma_buf_sync sync = {
+@@ -115,7 +117,8 @@ uint32_t UdmabufGraphicsBuffer::pitch() const
+     return m_attributes.pitch[0];
+ }
+ 
+-UDmabufAllocator::UDmabufAllocator()
++UDmabufAllocator::UDmabufAllocator(std::optional<dev_t> deviceId)
++    : m_deviceId(deviceId)
+ {
+ }
+ 
+@@ -124,13 +127,140 @@ GraphicsBuffer *UDmabufAllocator::allocate(const GraphicsBufferOptions &options)
+     if (!options.modifiers.contains(DRM_FORMAT_MOD_LINEAR)) {
+         return nullptr;
+     }
+-    return allocate(options.format, options.size);
++    return allocate(options.format, options.size, m_deviceId);
+ }
+ 
++#if defined(Q_OS_LINUX)
++namespace
++{
++
++struct IonHeapData
++{
++    char name[32];
++    uint32_t type;
++    uint32_t heapId;
++    uint32_t reserved[3];
++};
++
++struct IonHeapQuery
++{
++    uint32_t cnt;
++    uint32_t reserved0;
++    uint64_t heaps;
++    uint32_t reserved1;
++    uint32_t reserved2;
++};
++
++struct IonAllocData
++{
++    uint64_t len;
++    uint32_t heapIdMask;
++    uint32_t flags;
++    uint32_t fd;
++    uint32_t unused;
++};
++
++constexpr unsigned long kIonIocAlloc = _IOWR('I', 0, IonAllocData);
++constexpr unsigned long kIonIocHeapQuery = _IOWR('I', 8, IonHeapQuery);
++
++struct IonState
++{
++    FileDescriptor fd;
++    uint32_t heapMask = 0;
++    dev_t devId = 0;
++};
++
++const IonState &ionState()
++{
++    static const IonState state = []() {
++        IonState s;
++        s.fd = FileDescriptor(::open("/dev/ion", O_RDONLY | O_CLOEXEC));
++        if (!s.fd.isValid()) {
++            return s;
++        }
++        struct stat st;
++        if (fstat(s.fd.get(), &st) == 0) {
++            s.devId = st.st_rdev;
++        }
++        IonHeapData heaps[16]{};
++        IonHeapQuery query{
++            .cnt = 16,
++            .heaps = uintptr_t(heaps),
++        };
++        if (ioctl(s.fd.get(), kIonIocHeapQuery, &query) == 0) {
++            for (uint32_t i = 0; i < query.cnt && i < 16; i++) {
++                if (heaps[i].type == 0 /* ION_HEAP_TYPE_SYSTEM */) {
++                    s.heapMask = 1u << heaps[i].heapId;
++                    break;
++                }
++            }
++        }
++        if (!s.heapMask) {
++            s.fd.reset();
++        }
++        return s;
++    }();
++    return state;
++}
++
++GraphicsBuffer *allocateIonBuffer(uint32_t format, const QSize &size, int stride, int bufferSize, std::optional<dev_t> deviceId)
++{
++    const IonState &ion = ionState();
++    if (!ion.fd.isValid() || !ion.heapMask) {
++        return nullptr;
++    }
++
++    IonAllocData alloc{
++        .len = uint64_t(bufferSize),
++        .heapIdMask = ion.heapMask,
++        .flags = 1, // cached system heap allocation
++    };
++    if (ioctl(ion.fd.get(), kIonIocAlloc, &alloc) < 0) {
++        qCWarning(KWIN_CORE, "Allocating ION dmabuf (%d bytes) failed: %s", bufferSize, strerror(errno));
++        return nullptr;
++    }
++
++    FileDescriptor dmabufFd(int(alloc.fd));
++    fcntl(dmabufFd.get(), F_SETFD, FD_CLOEXEC);
++
++    MemoryMap memoryMap(stride * size.height(), PROT_READ | PROT_WRITE, MAP_SHARED, dmabufFd.get(), 0);
++    if (!memoryMap.isValid()) {
++        qCWarning(KWIN_CORE, "Mapping ION dmabuf failed!");
++        return nullptr;
++    }
++
++    dev_t devId = ion.devId;
++    if (deviceId) {
++        devId = *deviceId;
++    } else if (!GpuManager::self()->renderDevices().empty()) {
++        devId = GpuManager::self()->renderDevices().front()->deviceId();
++    }
++
++    DmaBufAttributes dmabufAttributes;
++    dmabufAttributes.planeCount = 1;
++    dmabufAttributes.width = size.width();
++    dmabufAttributes.height = size.height();
++    dmabufAttributes.format = format;
++    dmabufAttributes.modifier = DRM_FORMAT_MOD_LINEAR;
++    dmabufAttributes.device = devId;
++    dmabufAttributes.fd[0] = std::move(dmabufFd);
++    dmabufAttributes.offset[0] = 0;
++    dmabufAttributes.pitch[0] = stride;
++    return new UdmabufGraphicsBuffer(std::move(dmabufAttributes), std::move(memoryMap));
++}
++
++} // namespace
++#endif
++
+ GraphicsBuffer *UDmabufAllocator::allocate(uint32_t format, const QSize &size)
++{
++    return allocate(format, size, std::nullopt);
++}
++
++GraphicsBuffer *UDmabufAllocator::allocate(uint32_t format, const QSize &size, std::optional<dev_t> deviceId)
+ {
+ #if HAVE_MEMFD && defined(Q_OS_LINUX)
+-    if (!GpuManager::self()->udmabuf().isValid()) {
++    if (size.isEmpty()) {
+         return nullptr;
+     }
+     auto info = FormatInfo::get(format);
+@@ -144,6 +274,10 @@ GraphicsBuffer *UDmabufAllocator::allocate(uint32_t format, const QSize &size)
+     const int stride = align(paddedWidth * info->bitsPerPixel / 8, 256);
+     const int bufferSize = align(paddedHeight * stride, getpagesize());
+ 
++    if (!GpuManager::self()->udmabuf().isValid()) {
++        return allocateIonBuffer(format, size, stride, bufferSize, deviceId);
++    }
++
+     FileDescriptor fd = FileDescriptor(memfd_create("udmabuf", MFD_CLOEXEC | MFD_ALLOW_SEALING));
+     if (!fd.isValid()) {
+         qCWarning(KWIN_CORE, "Creating memfd for udmabuf failed!");
+diff --git a/src/core/udmabufallocator.h b/src/core/udmabufallocator.h
+index 147fdd7..1d39dee 100644
+--- a/src/core/udmabufallocator.h
++++ b/src/core/udmabufallocator.h
+@@ -7,17 +7,24 @@
+ #include "core/graphicsbufferallocator.h"
+ #include "utils/filedescriptor.h"
+ 
++#include <optional>
++#include <sys/types.h>
++
+ namespace KWin
+ {
+ 
+ class KWIN_EXPORT UDmabufAllocator : public GraphicsBufferAllocator
+ {
+ public:
+-    explicit UDmabufAllocator();
++    explicit UDmabufAllocator(std::optional<dev_t> deviceId = std::nullopt);
+ 
+     GraphicsBuffer *allocate(const GraphicsBufferOptions &options) override;
+ 
+     static GraphicsBuffer *allocate(uint32_t format, const QSize &size);
++    static GraphicsBuffer *allocate(uint32_t format, const QSize &size, std::optional<dev_t> deviceId);
++
++private:
++    const std::optional<dev_t> m_deviceId;
+ };
+ 
+ }
+diff --git a/src/opengl/eglbackend.cpp b/src/opengl/eglbackend.cpp
+index 2161b31..492ee8f 100644
+--- a/src/opengl/eglbackend.cpp
++++ b/src/opengl/eglbackend.cpp
+@@ -212,11 +212,14 @@ bool EglBackend::initClientExtensions()
  
      m_clientExtensions = clientExtensionsString.split(' ');
  
@@ -66,8 +301,8 @@
 +        qCWarning(KWIN_OPENGL, "Required client extension EGL_EXT_platform_base is not supported");
 +        return false;
 +    }
-+    if (!hasClientExtension(QByteArrayLiteral("EGL_KHR_platform_gbm")) &&
-+        !hasClientExtension(QByteArrayLiteral("EGL_MESA_platform_surfaceless"))) {
++    if (!hasClientExtension(QByteArrayLiteral("EGL_KHR_platform_gbm"))
++        && !hasClientExtension(QByteArrayLiteral("EGL_MESA_platform_surfaceless"))) {
 +        qCWarning(KWIN_OPENGL, "Required client extension EGL_KHR_platform_gbm or EGL_MESA_platform_surfaceless is not supported");
 +        return false;
      }
