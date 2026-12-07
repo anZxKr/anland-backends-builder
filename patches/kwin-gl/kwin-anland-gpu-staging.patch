@@ -20,6 +20,17 @@ diff --git a/producers/kde/anland_backend/src/backends/anland/anland_backend.cpp
 index 6a6e882..0daf60a 100644
 --- a/producers/kde/anland_backend/src/backends/anland/anland_backend.cpp
 +++ b/producers/kde/anland_backend/src/backends/anland/anland_backend.cpp
+@@ -9,6 +9,7 @@
+ #include "anland_audio.h"
+ #include "anland_camera.h"
+ #include "anland_egl_backend.h"
++#include "anland_gpu_staging.h"
+ #include "anland_input.h"
+ #include "anland_logging.h"
+ #include "anland_output.h"
+@@ -18,6 +19,7 @@
+ #include "core/renderloop.h"
+ #include "inputmethod.h"
  #include "main.h"
 +#include "opengl/eglcontext.h"
  #include "opengl/egldisplay.h"
