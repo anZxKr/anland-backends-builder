@@ -27,7 +27,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/fedora44-rootfs.tar.xz
-          key: fedora44-rootfs-20261117-b4e8aa76
+          key: fedora44-rootfs-20261117-b4e8aa76d2b3
 
       - name: Download rootfs when not cached
         if: steps.cache-rootfs.outputs.cache-hit != 'true'
