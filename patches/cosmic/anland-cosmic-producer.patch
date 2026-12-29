@@ -207,10 +207,10 @@ index 0000000..6c0e0d6
 +fi
 diff --git a/producers/cosmic/Arch_v5/startup.sh b/producers/cosmic/Arch_v5/startup.sh
 new file mode 100755
-index 0000000..6b82387
+index 0000000..a8f9fe0
 --- /dev/null
 +++ b/producers/cosmic/Arch_v5/startup.sh
-@@ -0,0 +1,33 @@
+@@ -0,0 +1,41 @@
 +#!/usr/bin/env bash
 +set -euo pipefail
 +
@@ -237,6 +237,14 @@ index 0000000..6b82387
 +export XWAYLAND_GBM_DEVICE="${XWAYLAND_GBM_DEVICE:-$ANLAND_DRM_DEVICE}"
 +export WGPU_BACKEND="${WGPU_BACKEND:-gl}"
 +export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
++
++if command -v systemctl >/dev/null 2>&1; then
++    systemctl --user unset-environment WAYLAND_DISPLAY DISPLAY >/dev/null 2>&1 || true
++    systemctl --user import-environment \
++        COSMIC_BACKEND ANLAND ANLAND_PRESENT_BACKEND ANLAND_SOCKET \
++        ANLAND_DRM_DEVICE XWAYLAND_GBM_DEVICE WGPU_BACKEND \
++        MESA_KBASE_NODE VK_DRIVER_FILES >/dev/null 2>&1 || true
++fi
 +
 +if [[ "${1:-}" == "--comp-only" ]]; then
 +    shift

@@ -1803,10 +1803,10 @@ index 0000000..a11431a
 +}
 diff --git a/src/backend/anland/mod.rs b/src/backend/anland/mod.rs
 new file mode 100644
-index 0000000..4a5f71b
+index 0000000..107c362
 --- /dev/null
 +++ b/src/backend/anland/mod.rs
-@@ -0,0 +1,1767 @@
+@@ -0,0 +1,1785 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +//! Anland backend: renders cosmic-comp directly into the Android consumer's dmabufs.
 +
@@ -2773,9 +2773,7 @@ index 0000000..4a5f71b
 +                }
 +            }
 +        }
-+        for event in events {
-+            state.process_input_event(event, InputBackendId::Normal);
-+        }
++        Self::process_input_events(state, events);
 +        for output in removed_outputs {
 +            state
 +                .common
@@ -2783,6 +2781,30 @@ index 0000000..4a5f71b
 +                .remove_heads(std::iter::once(&output));
 +            state.common.remove_output(&output);
 +            info!(output = %output.name(), "anland: external display disconnected");
++        }
++    }
++
++    fn process_input_events(
++        state: &mut State,
++        events: Vec<SeatInputEvent<input::AnlandInputBackend>>,
++    ) {
++        for event in events {
++            let redraw = matches!(
++                &event,
++                SeatInputEvent::PointerMotion { .. }
++                    | SeatInputEvent::PointerMotionAbsolute { .. }
++                    | SeatInputEvent::PointerButton { .. }
++                    | SeatInputEvent::PointerAxis { .. }
++                    | SeatInputEvent::TabletToolAxis { .. }
++                    | SeatInputEvent::TabletToolProximity { .. }
++                    | SeatInputEvent::TabletToolTip { .. }
++                    | SeatInputEvent::TabletToolButton { .. }
++            );
++            state.process_input_event(event, InputBackendId::Normal);
++            if redraw {
++                let output = state.common.shell.read().seats.last_active().active_output();
++                state.backend.schedule_render(&output);
++            }
 +        }
 +    }
 +
@@ -2809,9 +2831,7 @@ index 0000000..4a5f71b
 +        if layout_changed {
 +            Self::on_output_layout_changed(state);
 +        }
-+        for event in events {
-+            state.process_input_event(event, InputBackendId::Normal);
-+        }
++        Self::process_input_events(state, events);
 +    }
 +
 +    fn poll_external_input(
@@ -3542,9 +3562,7 @@ index 0000000..4a5f71b
 +                if layout_changed {
 +                    AnlandState::on_output_layout_changed(state);
 +                }
-+                for event in events {
-+                    state.process_input_event(event, InputBackendId::Normal);
-+                }
++                AnlandState::process_input_events(state, events);
 +                AnlandState::finish_removed_outputs(state);
 +                AnlandState::start_text_keyboard(state);
 +                if state.backend.anland().text_keyboard.is_none() {
@@ -3901,6 +3919,19 @@ index 496fa07..f332f4a 100644
      let map_to_output = if let Some(device) = <dyn Any>::downcast_ref::<InputDevice>(device) {
          config
              .map_to_output(device)
+diff --git a/src/lib.rs b/src/lib.rs
+index f88cf75..33bd72f 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -67,7 +67,7 @@ impl State {
+         // into systemd and the session?
+         self.ready.call_once(|| {
+             // potentially tell systemd we are setup now
+-            if let state::BackendData::Kms(_) = &self.backend {
++            if let state::BackendData::Kms(_) | state::BackendData::Anland(_) = &self.backend {
+                 #[cfg(feature = "systemd")]
+                 systemd::ready(&self.common);
+                 if let Err(err) = dbus::ready(&self.common) {
 diff --git a/src/state.rs b/src/state.rs
 index e88f00c..dae0212 100644
 --- a/src/state.rs
