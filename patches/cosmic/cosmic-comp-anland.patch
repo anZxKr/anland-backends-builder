@@ -1,0 +1,4166 @@
+diff --git a/build.rs b/build.rs
+index b1cfaa9..c5bbffd 100644
+--- a/build.rs
++++ b/build.rs
+@@ -6,4 +6,11 @@ fn main() {
+         let git_hash = String::from_utf8(output.stdout).unwrap();
+         println!("cargo:rustc-env=GIT_HASH={}", git_hash);
+     }
++    if let Ok(lib) = std::env::var("ANLAND_COSMIC_BRIDGE_BUILD") {
++        println!("cargo:rustc-link-search=native={lib}");
++        println!("cargo:rustc-link-search=native={lib}/common/libdisplay_producer");
++        println!("cargo:rustc-link-lib=dylib=anland_cosmic_bridge");
++        println!("cargo:rustc-link-lib=dylib=display_producer");
++        println!("cargo:rerun-if-env-changed=ANLAND_COSMIC_BRIDGE_BUILD");
++    }
+ }
+diff --git a/src/backend/anland/client.rs b/src/backend/anland/client.rs
+new file mode 100644
+index 0000000..212db19
+--- /dev/null
++++ b/src/backend/anland/client.rs
+@@ -0,0 +1,291 @@
++//! Owning Rust facade for the shared producer device and scene.
++#[path = "ffi.rs"]
++pub mod ffi;
++
++use std::ffi::CString;
++use std::io;
++use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
++use std::ptr::NonNull;
++
++pub use ffi::{InputEvent, Output, SceneEvent};
++
++pub const PRESENTED: u32 = ffi::EVENT_PRESENTED;
++pub const BUFFER_RELEASED: u32 = ffi::EVENT_BUFFER_RELEASED;
++pub const COMMIT_DROPPED: u32 = ffi::EVENT_COMMIT_DROPPED;
++pub const OUTPUT_CHANGED: u32 = ffi::EVENT_OUTPUT_CHANGED;
++pub const RENDER_TARGET_READY: u32 = ffi::EVENT_RENDER_TARGET_READY;
++pub const INPUT_TYPE_CLIPBOARD: u32 = ffi::INPUT_TYPE_CLIPBOARD;
++pub const INPUT_TYPE_TEXT_INPUT: u32 = ffi::INPUT_TYPE_TEXT_INPUT;
++pub const INPUT_TYPE_RESOURCE: u32 = ffi::INPUT_TYPE_RESOURCE;
++
++fn failed(action: &str) -> io::Error {
++    io::Error::other(format!("anland: {action} failed"))
++}
++
++/// The bridge and its scene are single-thread owned by the compositor event loop.
++pub struct Client(NonNull<ffi::Bridge>);
++
++pub struct RenderTarget {
++    pub generation: u64,
++    pub index: u32,
++    pub count: u32,
++    pub width: u32,
++    pub height: u32,
++    pub format: u32,
++    pub stride: u32,
++    pub offset: u32,
++    pub modifier: u64,
++    pub fd: OwnedFd,
++}
++
++/// A scene event whose release fence, if any, closes on drop.
++pub struct Event {
++    pub data: SceneEvent,
++    pub release_fence: Option<OwnedFd>,
++}
++
++impl Client {
++    pub fn open(socket: &str) -> io::Result<Self> {
++        let socket = CString::new(socket).map_err(|_| failed("invalid socket name"))?;
++        let raw = unsafe { ffi::anland_cosmic_open(socket.as_ptr()) };
++        NonNull::new(raw)
++            .map(Self)
++            .ok_or_else(|| failed("open legacy daemon backend"))
++    }
++
++    pub fn open_direct(
++        fds: [OwnedFd; ffi::DISPLAY_DIRECT_FDS],
++        mode: Output,
++        name: &str,
++    ) -> io::Result<Self> {
++        let name = CString::new(name).map_err(|_| failed("invalid output name"))?;
++        let fds = fds.map(OwnedFd::into_raw_fd);
++        let raw = unsafe { ffi::anland_cosmic_open_direct(fds.as_ptr(), &mode, name.as_ptr()) };
++        NonNull::new(raw)
++            .map(Self)
++            .ok_or_else(|| failed("open direct display backend"))
++    }
++
++    pub fn pump(&mut self) -> io::Result<()> {
++        if unsafe { ffi::anland_cosmic_pump(self.0.as_ptr(), 0) } < 0 {
++            return Err(failed("pump"));
++        }
++        Ok(())
++    }
++
++    pub fn reconnect(&mut self) -> io::Result<()> {
++        if unsafe { ffi::anland_cosmic_reconnect(self.0.as_ptr()) } != 0 {
++            return Err(failed("reconnect"));
++        }
++        Ok(())
++    }
++
++    pub fn reopen(&mut self, socket: &str) -> io::Result<()> {
++        let socket = CString::new(socket).map_err(|_| failed("invalid socket name"))?;
++        if unsafe { ffi::anland_cosmic_reopen(self.0.as_ptr(), socket.as_ptr()) } != 0 {
++            return Err(failed("reopen"));
++        }
++        Ok(())
++    }
++
++    pub fn connected(&self) -> bool {
++        unsafe { ffi::anland_cosmic_connected(self.0.as_ptr()) != 0 }
++    }
++    pub fn daemon_alive(&self) -> bool {
++        unsafe { ffi::anland_cosmic_daemon_alive(self.0.as_ptr()) != 0 }
++    }
++    pub fn direct_peer_open(&self) -> bool {
++        unsafe { ffi::anland_cosmic_data_fd(self.0.as_ptr()) >= 0 }
++    }
++    pub fn generation(&self) -> u64 {
++        unsafe { ffi::anland_cosmic_generation(self.0.as_ptr()) }
++    }
++    pub fn drop_session(&mut self) {
++        unsafe { ffi::anland_cosmic_drop_session(self.0.as_ptr()) };
++    }
++
++    pub fn output(&mut self) -> io::Result<Output> {
++        let mut out = Output::default();
++        if unsafe { ffi::anland_cosmic_output_info(self.0.as_ptr(), &mut out) } != 0 {
++            return Err(failed("output unavailable"));
++        }
++        Ok(out)
++    }
++
++    pub fn target(&mut self) -> io::Result<RenderTarget> {
++        let mut out = ffi::Target::default();
++        if unsafe { ffi::anland_cosmic_get_target(self.0.as_ptr(), &mut out) } != 0 || out.fd < 0 {
++            return Err(failed("render target unavailable"));
++        }
++        let fd = unsafe { OwnedFd::from_raw_fd(out.fd) };
++        Ok(RenderTarget {
++            generation: out.generation,
++            index: out.index,
++            count: out.count,
++            width: out.width,
++            height: out.height,
++            format: out.format,
++            stride: out.stride,
++            offset: out.offset,
++            modifier: out.modifier,
++            fd,
++        })
++    }
++
++    pub fn submit(
++        &mut self,
++        generation: u64,
++        index: u32,
++        fence: Option<&OwnedFd>,
++    ) -> io::Result<u64> {
++        use std::os::fd::AsRawFd;
++        let mut id = 0;
++        let fd = fence.map_or(-1, |f| f.as_raw_fd());
++        if unsafe { ffi::anland_cosmic_submit(self.0.as_ptr(), generation, index, fd, &mut id) }
++            != 0
++        {
++            return Err(failed("submit"));
++        }
++        Ok(id)
++    }
++
++    pub fn events(&mut self) -> io::Result<Vec<Event>> {
++        let mut result = Vec::new();
++        loop {
++            let mut raw = [SceneEvent::default(); 64];
++            let mut count = 0usize;
++            if unsafe {
++                ffi::anland_cosmic_dispatch(
++                    self.0.as_ptr(),
++                    raw.as_mut_ptr(),
++                    raw.len(),
++                    &mut count,
++                )
++            } != 0
++            {
++                return Err(failed("dispatch"));
++            }
++            if count > raw.len() {
++                return Err(failed("invalid event count"));
++            }
++            for mut data in raw.into_iter().take(count) {
++                let fd = std::mem::replace(&mut data.release_fence_fd, -1);
++                let release_fence = (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) });
++                result.push(Event {
++                    data,
++                    release_fence,
++                });
++            }
++            if count < 64 {
++                break;
++            }
++        }
++        Ok(result)
++    }
++
++    pub fn poll_input(&mut self) -> io::Result<Option<InputEvent>> {
++        let mut event = InputEvent::default();
++        match unsafe { ffi::anland_cosmic_poll_input(self.0.as_ptr(), &mut event) } {
++            1 => Ok(Some(event)),
++            0 => Ok(None),
++            _ => Err(failed("input or session changed")),
++        }
++    }
++
++    pub fn reset_input(&mut self) {
++        unsafe { ffi::anland_cosmic_reset_input(self.0.as_ptr()) }
++    }
++
++    pub fn read_payload(&mut self, size: usize) -> io::Result<Vec<u8>> {
++        const MAX_PAYLOAD: usize = 1024 * 1024;
++        if size > MAX_PAYLOAD {
++            return Err(failed("payload too large"));
++        }
++        let mut bytes = vec![0; size];
++        if size > 0
++            && unsafe {
++                ffi::anland_cosmic_read_payload(
++                    self.0.as_ptr(),
++                    bytes.as_mut_ptr().cast(),
++                    size,
++                    100,
++                )
++            } != 1
++        {
++            return Err(failed("payload read"));
++        }
++        Ok(bytes)
++    }
++
++    pub fn read_fds(&mut self, timeout_ms: i32) -> io::Result<Option<Vec<OwnedFd>>> {
++        let mut raw = [-1; 9];
++        let mut count = 0;
++        let rc = unsafe {
++            ffi::anland_cosmic_read_fds(self.0.as_ptr(), raw.as_mut_ptr(), 9, &mut count, timeout_ms)
++        };
++        if count < 0 || count as usize > raw.len() {
++            for fd in raw.into_iter().filter(|fd| *fd >= 0) {
++                unsafe { libc_close(fd) };
++            }
++            return Err(failed("invalid fd count"));
++        }
++        let fds: Vec<OwnedFd> = raw
++            .into_iter()
++            .take(count as usize)
++            .filter(|fd| *fd >= 0)
++            .map(|fd| unsafe { OwnedFd::from_raw_fd(fd) })
++            .collect();
++        match rc {
++            1 => Ok(Some(fds)),
++            0 => Ok(None),
++            _ => Err(failed("resource fd read")),
++        }
++    }
++
++    pub fn send_clipboard(&mut self, bytes: &[u8]) -> io::Result<()> {
++        if unsafe {
++            ffi::anland_cosmic_send_clipboard(self.0.as_ptr(), bytes.as_ptr().cast(), bytes.len())
++        } < 0
++        {
++            return Err(failed("clipboard send"));
++        }
++        Ok(())
++    }
++
++    pub fn request_resources(&mut self, service: u32, args: Option<[u32; 3]>) -> io::Result<()> {
++        let args = args.as_ref().map_or(std::ptr::null(), |args| args.as_ptr());
++        if unsafe { ffi::anland_cosmic_request_resources(self.0.as_ptr(), service, args) } < 0 {
++            return Err(failed("resource request"));
++        }
++        Ok(())
++    }
++
++    pub fn set_consumer_var(&mut self, var: u32, value: u32) -> io::Result<()> {
++        if unsafe { ffi::anland_cosmic_set_consumer_var(self.0.as_ptr(), var, value) } < 0 {
++            return Err(failed("consumer variable update"));
++        }
++        Ok(())
++    }
++
++    pub fn scheduling(&mut self, pid: i32, flags: u8) -> io::Result<()> {
++        if unsafe { ffi::anland_cosmic_scheduling(self.0.as_ptr(), pid, flags) } < 0 {
++            return Err(failed("scheduling update"));
++        }
++        Ok(())
++    }
++
++    pub fn audio_fd(&mut self) -> i32 {
++        unsafe { ffi::anland_cosmic_audio_fd(self.0.as_ptr()) }
++    }
++}
++
++unsafe extern "C" {
++    #[link_name = "close"]
++    fn libc_close(fd: i32) -> i32;
++}
++
++impl Drop for Client {
++    fn drop(&mut self) {
++        unsafe { ffi::anland_cosmic_close(self.0.as_ptr()) };
++    }
++}
+diff --git a/src/backend/anland/clipboard.rs b/src/backend/anland/clipboard.rs
+new file mode 100644
+index 0000000..ecee4c3
+--- /dev/null
++++ b/src/backend/anland/clipboard.rs
+@@ -0,0 +1,62 @@
++//! Bounded client-selection reader. Only complete, current selections are usable.
++use std::os::fd::{AsRawFd, OwnedFd};
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::time::{Duration, Instant};
++
++pub(super) struct ReadResult {
++    pub selection: u64,
++    pub session: u64,
++    pub text: Option<String>,
++}
++
++pub(super) fn read_selection(fd: OwnedFd, epoch: &AtomicU64, selection: u64) -> Option<String> {
++    const MAX_BYTES: usize = 1024 * 1024;
++    let deadline = Instant::now() + Duration::from_secs(2);
++    let mut bytes = Vec::new();
++    loop {
++        if epoch.load(Ordering::Acquire) != selection || Instant::now() >= deadline {
++            return None;
++        }
++        let mut pfd = libc::pollfd {
++            fd: fd.as_raw_fd(),
++            events: libc::POLLIN,
++            revents: 0,
++        };
++        let timeout = deadline
++            .saturating_duration_since(Instant::now())
++            .as_millis()
++            .min(100) as i32;
++        let ready = unsafe { libc::poll(&mut pfd, 1, timeout) };
++        if ready < 0 {
++            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
++                continue;
++            }
++            return None;
++        }
++        if ready == 0 {
++            continue;
++        }
++        if pfd.revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
++            return None;
++        }
++        let mut chunk = [0u8; 4096];
++        let count = unsafe { libc::read(fd.as_raw_fd(), chunk.as_mut_ptr().cast(), chunk.len()) };
++        if count == 0 {
++            if epoch.load(Ordering::Acquire) != selection || Instant::now() >= deadline {
++                return None;
++            }
++            return String::from_utf8(bytes).ok();
++        }
++        if count < 0 {
++            match std::io::Error::last_os_error().kind() {
++                std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock => continue,
++                _ => return None,
++            }
++        }
++        let count = count as usize;
++        if count > MAX_BYTES - bytes.len() {
++            return None;
++        }
++        bytes.extend_from_slice(&chunk[..count]);
++    }
++}
+diff --git a/src/backend/anland/ffi.rs b/src/backend/anland/ffi.rs
+new file mode 100644
+index 0000000..e6d2fef
+--- /dev/null
++++ b/src/backend/anland/ffi.rs
+@@ -0,0 +1,215 @@
++//! Layout-free Rust declarations for the cosmic-comp Anland C bridge.
++#![allow(dead_code)]
++use std::ffi::{c_char, c_int, c_void};
++
++pub const MAX_BUFS: usize = 8;
++pub const EVENT_PRESENTED: u32 = 1;
++pub const EVENT_BUFFER_RELEASED: u32 = 2;
++pub const EVENT_COMMIT_DROPPED: u32 = 3;
++pub const EVENT_OUTPUT_CHANGED: u32 = 4;
++pub const EVENT_RENDER_TARGET_READY: u32 = 5;
++pub const INPUT_TYPE_TOUCH: u32 = 1;
++pub const INPUT_TYPE_KEY: u32 = 2;
++pub const INPUT_TYPE_POINTER_MOTION: u32 = 3;
++pub const INPUT_TYPE_POINTER_BUTTON: u32 = 4;
++pub const INPUT_TYPE_POINTER_AXIS: u32 = 5;
++pub const INPUT_TYPE_TOUCH_FRAME: u32 = 6;
++pub const INPUT_TYPE_DISPLAY_REFRESH: u32 = 7;
++pub const INPUT_TYPE_CLIPBOARD: u32 = 8;
++pub const INPUT_TYPE_TEXT_INPUT: u32 = 9;
++pub const INPUT_TYPE_RESOURCE: u32 = 11;
++pub const INPUT_TYPE_RESOURCE_INVALID: u32 = 12;
++pub const INPUT_TYPE_TABLET_FRAME: u32 = 16;
++pub const INPUT_TYPE_DISPLAY_EVENT: u32 = 17;
++pub const INPUT_TYPE_POINTER_RELATIVE: u32 = 18;
++pub const DISPLAY_EVENT_ADD: u8 = 1;
++pub const DISPLAY_EVENT_UPDATE: u8 = 2;
++pub const DISPLAY_EVENT_REMOVE: u8 = 3;
++pub const DISPLAY_DIRECT_FDS: usize = 4;
++pub const INPUT_ACTION_DOWN: i32 = 0;
++pub const INPUT_ACTION_UP: i32 = 1;
++pub const INPUT_ACTION_MOVE: i32 = 2;
++pub const TABLET_TOOL_PEN: u32 = 1;
++pub const TABLET_TOOL_ERASER: u32 = 2;
++pub const TABLET_CAP_PRESSURE: u32 = 1;
++pub const TABLET_CAP_TILT: u32 = 2;
++pub const TABLET_CAP_DISTANCE: u32 = 4;
++pub const TABLET_FLAG_PROXIMITY: u32 = 1;
++pub const TABLET_FLAG_TIP_DOWN: u32 = 2;
++pub const TABLET_FLAG_CANCELED: u32 = 4;
++pub const TABLET_BUTTON_PRIMARY: u32 = 1;
++pub const TABLET_BUTTON_SECONDARY: u32 = 2;
++pub const SERVICE_TYPE_CAMERA: u32 = 1;
++pub const SERVICE_TYPE_DISPLAY: u32 = 2;
++pub const DEVICE_VAR_CAPTURE_MOUSE: u32 = 1;
++pub const DEVICE_VAR_EXTENDED_DISPLAY: u32 = 2;
++pub const EXTENDED_DISPLAY_AVAILABLE: u32 = 1;
++pub const SCHED_FLAG_SETTREE: u8 = 1;
++pub const SCHED_FLAG_ON: u8 = 2;
++
++#[repr(C)]
++pub struct Bridge {
++    _private: [u8; 0],
++}
++#[repr(C)]
++#[derive(Default, Clone, Copy)]
++pub struct Output {
++    pub width: u32,
++    pub height: u32,
++    pub refresh_mhz: u32,
++    pub format: u32,
++}
++#[repr(C)]
++#[derive(Default)]
++pub struct Target {
++    pub generation: u64,
++    pub index: u32,
++    pub count: u32,
++    pub width: u32,
++    pub height: u32,
++    pub format: u32,
++    pub stride: u32,
++    pub offset: u32,
++    pub modifier: u64,
++    pub fd: c_int,
++}
++#[repr(C)]
++#[derive(Default, Clone, Copy)]
++pub struct SceneEvent {
++    pub type_: u32,
++    pub generation: u64,
++    pub commit_id: u64,
++    pub index: u32,
++    pub count: u32,
++    pub width: u32,
++    pub height: u32,
++    pub refresh_mhz: u32,
++    pub presentation_ns: u64,
++    pub buffer_id: u64,
++    pub release_fence_fd: c_int,
++}
++#[repr(C)]
++#[derive(Default, Clone, Copy)]
++pub struct DisplayEvent {
++    pub id: u32,
++    pub refresh_mhz: u32,
++    pub width: u16,
++    pub height: u16,
++    pub action: u8,
++    pub format: u8,
++    pub announcement: u16,
++}
++#[repr(C)]
++#[derive(Default, Clone, Copy)]
++pub struct InputEvent {
++    pub type_: u32,
++    pub action: i32,
++    pub code: i32,
++    pub pointer_id: i32,
++    pub discrete: i32,
++    pub x: f32,
++    pub y: f32,
++    pub dx: f32,
++    pub dy: f32,
++    pub value: f32,
++    pub payload_size: u32,
++    pub resource_type: u32,
++    pub fd_count: u32,
++    pub refresh_mhz: u32,
++    pub resource_id: u32,
++    pub resource_serial: u32,
++    pub display: DisplayEvent,
++    pub tablet_previous: TabletSample,
++    pub tablet_current: TabletSample,
++}
++#[repr(C)]
++#[derive(Default, Clone, Copy, Debug)]
++pub struct TabletSample {
++    pub tool_id: u32,
++    pub tool_type: u32,
++    pub capabilities: u32,
++    pub device_id: u32,
++    pub flags: u32,
++    pub buttons: u32,
++    pub time_msec: u32,
++    pub x: f32,
++    pub y: f32,
++    pub pressure: f32,
++    pub tilt_x: f32,
++    pub tilt_y: f32,
++    pub distance: f32,
++}
++unsafe extern "C" {
++    pub fn anland_cosmic_open(endpoint: *const c_char) -> *mut Bridge;
++    pub fn anland_cosmic_open_direct(
++        fds: *const c_int,
++        mode: *const Output,
++        name: *const c_char,
++    ) -> *mut Bridge;
++    pub fn anland_cosmic_close(bridge: *mut Bridge);
++    pub fn anland_cosmic_pump(bridge: *mut Bridge, timeout_ms: c_int) -> c_int;
++    pub fn anland_cosmic_reconnect(bridge: *mut Bridge) -> c_int;
++    pub fn anland_cosmic_reopen(bridge: *mut Bridge, endpoint: *const c_char) -> c_int;
++    pub fn anland_cosmic_connected(bridge: *mut Bridge) -> c_int;
++    pub fn anland_cosmic_daemon_alive(bridge: *mut Bridge) -> c_int;
++    pub fn anland_cosmic_data_fd(bridge: *mut Bridge) -> c_int;
++    pub fn anland_cosmic_generation(bridge: *mut Bridge) -> u64;
++    pub fn anland_cosmic_drop_session(bridge: *mut Bridge);
++    pub fn anland_cosmic_output_info(bridge: *mut Bridge, out: *mut Output) -> c_int;
++    pub fn anland_cosmic_get_target(bridge: *mut Bridge, out: *mut Target) -> c_int;
++    pub fn anland_cosmic_submit(
++        bridge: *mut Bridge,
++        generation: u64,
++        index: u32,
++        fence: c_int,
++        commit_id: *mut u64,
++    ) -> c_int;
++    pub fn anland_cosmic_dispatch(
++        bridge: *mut Bridge,
++        events: *mut SceneEvent,
++        capacity: usize,
++        count: *mut usize,
++    ) -> c_int;
++    pub fn anland_cosmic_poll_input(bridge: *mut Bridge, out: *mut InputEvent) -> c_int;
++    pub fn anland_cosmic_reset_input(bridge: *mut Bridge);
++    pub fn anland_cosmic_read_payload(
++        bridge: *mut Bridge,
++        buf: *mut c_void,
++        size: usize,
++        timeout_ms: c_int,
++    ) -> c_int;
++    pub fn anland_cosmic_read_fds(
++        bridge: *mut Bridge,
++        fds: *mut c_int,
++        max: c_int,
++        count: *mut c_int,
++        timeout_ms: c_int,
++    ) -> c_int;
++    pub fn anland_cosmic_send_clipboard(
++        bridge: *mut Bridge,
++        buf: *const c_void,
++        size: usize,
++    ) -> c_int;
++    pub fn anland_cosmic_request_resources(
++        bridge: *mut Bridge,
++        service: u32,
++        args: *const u32,
++    ) -> c_int;
++    pub fn anland_cosmic_set_consumer_var(bridge: *mut Bridge, var: u32, value: u32) -> c_int;
++    pub fn anland_cosmic_scheduling(bridge: *mut Bridge, pid: i32, flags: u8) -> c_int;
++    pub fn anland_cosmic_audio_fd(bridge: *mut Bridge) -> c_int;
++    #[cfg(have_anland_audio)]
++    pub fn anland_audio_start() -> c_int;
++    #[cfg(have_anland_audio)]
++    pub fn anland_audio_stop();
++    #[cfg(have_anland_audio)]
++    pub fn anland_audio_set_fd(fd: c_int);
++    #[cfg(have_anland_audio)]
++    pub fn anland_camera_start() -> c_int;
++    #[cfg(have_anland_audio)]
++    pub fn anland_camera_stop();
++    #[cfg(have_anland_audio)]
++    pub fn anland_camera_set_resources(ctrl_fd: c_int, stream_fds: *const c_int, count: c_int);
++    #[cfg(have_anland_audio)]
++    pub fn anland_camera_clear();
++}
+diff --git a/src/backend/anland/frame_state.rs b/src/backend/anland/frame_state.rs
+new file mode 100644
+index 0000000..de09964
+--- /dev/null
++++ b/src/backend/anland/frame_state.rs
+@@ -0,0 +1,76 @@
++//! Frame-loop bridge state, independent of the compositor and transport.
++#[derive(Default, Debug)]
++pub struct FrameState {
++    generation: Option<u64>,
++    target: Option<(u64, u32)>,
++    pending: Option<u64>,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum FrameAction {
++    None,
++    QueueRedraw,
++    Complete(u64),
++    Cancel(u64),
++}
++
++impl FrameState {
++    pub fn new() -> Self {
++        Self::default()
++    }
++
++    pub fn reset(&mut self, generation: u64) -> FrameAction {
++        self.generation = Some(generation);
++        self.target = None;
++        self.pending
++            .take()
++            .map_or(FrameAction::None, FrameAction::Cancel)
++    }
++
++    pub fn target_ready(&mut self, generation: u64, index: u32, count: u32) -> FrameAction {
++        if self.generation != Some(generation) || count == 0 || index >= count {
++            return FrameAction::None;
++        }
++        self.target = Some((generation, index));
++        FrameAction::QueueRedraw
++    }
++
++    pub fn target(&self) -> Option<(u64, u32)> {
++        if self.pending.is_some() {
++            None
++        } else {
++            self.target
++        }
++    }
++
++    pub fn submitted(&mut self, generation: u64, index: u32, commit_id: u64) -> bool {
++        if commit_id == 0
++            || self.pending.is_some()
++            || self.target != Some((generation, index))
++            || self.generation != Some(generation)
++        {
++            return false;
++        }
++        self.target = None;
++        self.pending = Some(commit_id);
++        true
++    }
++
++    pub fn presented(&mut self, commit_id: u64) -> FrameAction {
++        if self.pending == Some(commit_id) {
++            self.pending = None;
++            FrameAction::Complete(commit_id)
++        } else {
++            FrameAction::None
++        }
++    }
++
++    pub fn dropped(&mut self, commit_id: u64) -> FrameAction {
++        if self.pending == Some(commit_id) {
++            self.pending = None;
++            FrameAction::Cancel(commit_id)
++        } else {
++            FrameAction::None
++        }
++    }
++}
+diff --git a/src/backend/anland/input.rs b/src/backend/anland/input.rs
+new file mode 100644
+index 0000000..4a17cc3
+--- /dev/null
++++ b/src/backend/anland/input.rs
+@@ -0,0 +1,1116 @@
++//! Anland input backend: feeds Smithay input events from the anland consumer.
++
++use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque, btree_map::Entry};
++use std::path::PathBuf;
++use std::sync::atomic::{AtomicU32, Ordering};
++use std::time::Duration;
++
++use smithay::backend::input::{
++    AbsolutePositionEvent, Axis, AxisRelativeDirection, AxisSource, ButtonState, Device,
++    DeviceCapability, Event, InputBackend, KeyState, KeyboardKeyEvent, Keycode, PointerAxisEvent,
++    PointerButtonEvent, PointerMotionAbsoluteEvent, PointerMotionEvent, ProximityState,
++    TabletToolAxisEvent, TabletToolButtonEvent, TabletToolCapabilities, TabletToolDescriptor,
++    TabletToolEvent, TabletToolProximityEvent, TabletToolTipEvent, TabletToolTipState,
++    TabletToolType, TouchDownEvent, TouchEvent, TouchFrameEvent, TouchMotionEvent, TouchSlot,
++    TouchUpEvent,
++};
++
++use super::{OutputId, ffi};
++
++pub(super) fn monotonic_time() -> Duration {
++    let mut ts = libc::timespec {
++        tv_sec: 0,
++        tv_nsec: 0,
++    };
++    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
++    Duration::new(ts.tv_sec.max(0) as u64, ts.tv_nsec.max(0) as u32)
++}
++
++/// The consumer's general input device or one of its graphics-tablet devices.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
++pub struct AnlandDevice {
++    tablet_id: Option<u32>,
++    output_id: Option<OutputId>,
++}
++
++impl AnlandDevice {
++    fn consumer(output_id: Option<OutputId>) -> Self {
++        Self {
++            tablet_id: None,
++            output_id,
++        }
++    }
++
++    fn tablet(device_id: u32, output_id: Option<OutputId>) -> Self {
++        Self {
++            tablet_id: Some(device_id),
++            output_id,
++        }
++    }
++
++    pub fn output_id(&self) -> Option<OutputId> {
++        self.output_id
++    }
++}
++
++impl Device for AnlandDevice {
++    fn id(&self) -> String {
++        let device = self
++            .tablet_id
++            .map_or_else(|| "anland".to_string(), |id| format!("anland-tablet-{id}"));
++        match self.output_id {
++            Some(id) => format!("{device}-{}", id.get()),
++            None => device,
++        }
++    }
++
++    fn name(&self) -> String {
++        self.tablet_id.map_or_else(
++            || "anland consumer input".to_string(),
++            |id| format!("Anland graphics tablet {id}"),
++        )
++    }
++
++    fn has_capability(&self, capability: DeviceCapability) -> bool {
++        match self.tablet_id {
++            Some(_) => capability == DeviceCapability::TabletTool,
++            None => matches!(
++                capability,
++                DeviceCapability::Keyboard | DeviceCapability::Pointer | DeviceCapability::Touch
++            ),
++        }
++    }
++
++    fn usb_id(&self) -> Option<(u32, u32)> {
++        None
++    }
++
++    fn syspath(&self) -> Option<PathBuf> {
++        None
++    }
++}
++
++/// The consumer reports coordinates in its native (physical) pixel space.
++#[derive(Debug, Clone, Copy)]
++pub struct AnlandEventBase {
++    output_id: Option<OutputId>,
++    pub time_usec: u64,
++    pub native_w: u32,
++    pub native_h: u32,
++    pub x: f64,
++    pub y: f64,
++}
++
++impl AnlandEventBase {
++    fn x_transformed(&self, width: i32) -> f64 {
++        if self.native_w == 0 {
++            return self.x;
++        }
++        self.x * (width as f64) / (self.native_w as f64)
++    }
++
++    fn y_transformed(&self, height: i32) -> f64 {
++        if self.native_h == 0 {
++            return self.y;
++        }
++        self.y * (height as f64) / (self.native_h as f64)
++    }
++}
++
++impl Event<AnlandInputBackend> for AnlandEventBase {
++    fn time(&self) -> u64 {
++        self.time_usec
++    }
++
++    fn device(&self) -> AnlandDevice {
++        AnlandDevice::consumer(self.output_id)
++    }
++}
++
++impl AbsolutePositionEvent<AnlandInputBackend> for AnlandEventBase {
++    fn x(&self) -> f64 {
++        self.x
++    }
++
++    fn y(&self) -> f64 {
++        self.y
++    }
++
++    fn x_transformed(&self, width: i32) -> f64 {
++        AnlandEventBase::x_transformed(self, width)
++    }
++
++    fn y_transformed(&self, height: i32) -> f64 {
++        AnlandEventBase::y_transformed(self, height)
++    }
++}
++
++#[derive(Debug, Clone, Copy)]
++pub struct AnlandKeyboardKeyEvent {
++    pub base: AnlandEventBase,
++    pub keycode: u32,
++    pub state: KeyState,
++}
++
++impl Event<AnlandInputBackend> for AnlandKeyboardKeyEvent {
++    fn time(&self) -> u64 {
++        self.base.time()
++    }
++
++    fn device(&self) -> AnlandDevice {
++        self.base.device()
++    }
++}
++
++impl KeyboardKeyEvent<AnlandInputBackend> for AnlandKeyboardKeyEvent {
++    fn key_code(&self) -> Keycode {
++        Keycode::from(self.keycode + 8)
++    }
++
++    fn state(&self) -> KeyState {
++        self.state
++    }
++
++    fn count(&self) -> u32 {
++        1
++    }
++}
++
++#[derive(Debug, Clone, Copy)]
++pub struct AnlandPointerMotionEvent {
++    pub base: AnlandEventBase,
++    pub dx: f64,
++    pub dy: f64,
++}
++
++impl Event<AnlandInputBackend> for AnlandPointerMotionEvent {
++    fn time(&self) -> u64 {
++        self.base.time()
++    }
++
++    fn device(&self) -> AnlandDevice {
++        self.base.device()
++    }
++}
++
++impl PointerMotionEvent<AnlandInputBackend> for AnlandPointerMotionEvent {
++    fn delta_x(&self) -> f64 {
++        self.dx
++    }
++
++    fn delta_y(&self) -> f64 {
++        self.dy
++    }
++
++    fn delta_x_unaccel(&self) -> f64 {
++        self.dx
++    }
++
++    fn delta_y_unaccel(&self) -> f64 {
++        self.dy
++    }
++}
++
++#[derive(Debug, Clone, Copy)]
++pub struct AnlandPointerMotionAbsoluteEvent(pub AnlandEventBase);
++
++impl Event<AnlandInputBackend> for AnlandPointerMotionAbsoluteEvent {
++    fn time(&self) -> u64 {
++        self.0.time()
++    }
++
++    fn device(&self) -> AnlandDevice {
++        self.0.device()
++    }
++}
++
++impl AbsolutePositionEvent<AnlandInputBackend> for AnlandPointerMotionAbsoluteEvent {
++    fn x(&self) -> f64 {
++        self.0.x()
++    }
++
++    fn y(&self) -> f64 {
++        self.0.y()
++    }
++
++    fn x_transformed(&self, width: i32) -> f64 {
++        self.0
++            .x_transformed(width)
++            .clamp(0.5, f64::from(width.max(1)) - 0.5)
++    }
++
++    fn y_transformed(&self, height: i32) -> f64 {
++        self.0
++            .y_transformed(height)
++            .clamp(0.5, f64::from(height.max(1)) - 0.5)
++    }
++}
++
++impl PointerMotionAbsoluteEvent<AnlandInputBackend> for AnlandPointerMotionAbsoluteEvent {}
++
++#[derive(Default)]
++pub(super) struct SeatInput {
++    keys: BTreeMap<i32, HashSet<OutputId>>,
++    buttons: BTreeMap<i32, HashSet<OutputId>>,
++}
++
++impl SeatInput {
++    pub(super) fn track(&mut self, id: OutputId, raw: &ffi::InputEvent) -> bool {
++        let (pressed, code, down) = match raw.type_ {
++            ffi::INPUT_TYPE_KEY => (
++                &mut self.keys,
++                raw.code.max(0),
++                raw.action == ffi::INPUT_ACTION_DOWN,
++            ),
++            ffi::INPUT_TYPE_POINTER_BUTTON => (&mut self.buttons, raw.code, raw.action != 0),
++            _ => return true,
++        };
++        if down {
++            let owners = pressed.entry(code).or_default();
++            let first_press = owners.is_empty();
++            owners.insert(id);
++            return first_press;
++        }
++
++        let Entry::Occupied(mut entry) = pressed.entry(code) else {
++            return false;
++        };
++        let owners = entry.get_mut();
++        if owners.remove(&id) && !owners.is_empty() {
++            return false;
++        }
++        entry.remove();
++        true
++    }
++
++    pub(super) fn take_releases(&mut self, id: OutputId) -> Vec<ffi::InputEvent> {
++        let mut releases = Vec::new();
++        for (pressed, type_, action) in [
++            (&mut self.keys, ffi::INPUT_TYPE_KEY, ffi::INPUT_ACTION_UP),
++            (&mut self.buttons, ffi::INPUT_TYPE_POINTER_BUTTON, 0),
++        ] {
++            pressed.retain(|&code, owners| {
++                if !owners.remove(&id) || !owners.is_empty() {
++                    return true;
++                }
++                releases.push(ffi::InputEvent {
++                    type_,
++                    code,
++                    action,
++                    ..Default::default()
++                });
++                false
++            });
++        }
++        releases
++    }
++}
++
++#[derive(Debug, Clone, Copy)]
++pub struct AnlandPointerButtonEvent {
++    pub base: AnlandEventBase,
++    pub button: u32,
++    pub state: ButtonState,
++}
++
++impl Event<AnlandInputBackend> for AnlandPointerButtonEvent {
++    fn time(&self) -> u64 {
++        self.base.time()
++    }
++
++    fn device(&self) -> AnlandDevice {
++        self.base.device()
++    }
++}
++
++impl PointerButtonEvent<AnlandInputBackend> for AnlandPointerButtonEvent {
++    fn button_code(&self) -> u32 {
++        self.button
++    }
++
++    fn state(&self) -> ButtonState {
++        self.state
++    }
++}
++
++#[derive(Debug, Clone, Copy)]
++pub struct AnlandPointerAxisEvent {
++    pub base: AnlandEventBase,
++    pub axis: u32,
++    pub value: f64,
++    pub discrete: i32,
++}
++
++impl Event<AnlandInputBackend> for AnlandPointerAxisEvent {
++    fn time(&self) -> u64 {
++        self.base.time()
++    }
++
++    fn device(&self) -> AnlandDevice {
++        self.base.device()
++    }
++}
++
++impl PointerAxisEvent<AnlandInputBackend> for AnlandPointerAxisEvent {
++    fn amount(&self, axis: Axis) -> Option<f64> {
++        match (self.axis, axis) {
++            (0, Axis::Vertical) | (1, Axis::Horizontal) => Some(self.value),
++            _ => None,
++        }
++    }
++
++    fn amount_v120(&self, axis: Axis) -> Option<f64> {
++        match (self.axis, axis) {
++            (0, Axis::Vertical) | (1, Axis::Horizontal) => Some(f64::from(self.discrete) * 120.),
++            _ => None,
++        }
++    }
++
++    fn source(&self) -> AxisSource {
++        AxisSource::Wheel
++    }
++
++    fn relative_direction(&self, _axis: Axis) -> AxisRelativeDirection {
++        AxisRelativeDirection::Identical
++    }
++}
++
++#[derive(Debug, Clone, Copy)]
++pub struct AnlandTouchDownEvent {
++    pub base: AnlandEventBase,
++    pub slot: TouchSlot,
++}
++
++impl Event<AnlandInputBackend> for AnlandTouchDownEvent {
++    fn time(&self) -> u64 {
++        self.base.time()
++    }
++
++    fn device(&self) -> AnlandDevice {
++        self.base.device()
++    }
++}
++
++impl TouchEvent<AnlandInputBackend> for AnlandTouchDownEvent {
++    fn slot(&self) -> TouchSlot {
++        self.slot
++    }
++}
++
++impl AbsolutePositionEvent<AnlandInputBackend> for AnlandTouchDownEvent {
++    fn x(&self) -> f64 {
++        self.base.x()
++    }
++
++    fn y(&self) -> f64 {
++        self.base.y()
++    }
++
++    fn x_transformed(&self, width: i32) -> f64 {
++        self.base.x_transformed(width)
++    }
++
++    fn y_transformed(&self, height: i32) -> f64 {
++        self.base.y_transformed(height)
++    }
++}
++
++impl TouchDownEvent<AnlandInputBackend> for AnlandTouchDownEvent {}
++
++#[derive(Debug, Clone, Copy)]
++pub struct AnlandTouchMotionEvent {
++    pub base: AnlandEventBase,
++    pub slot: TouchSlot,
++}
++
++impl Event<AnlandInputBackend> for AnlandTouchMotionEvent {
++    fn time(&self) -> u64 {
++        self.base.time()
++    }
++
++    fn device(&self) -> AnlandDevice {
++        self.base.device()
++    }
++}
++
++impl TouchEvent<AnlandInputBackend> for AnlandTouchMotionEvent {
++    fn slot(&self) -> TouchSlot {
++        self.slot
++    }
++}
++
++impl AbsolutePositionEvent<AnlandInputBackend> for AnlandTouchMotionEvent {
++    fn x(&self) -> f64 {
++        self.base.x()
++    }
++
++    fn y(&self) -> f64 {
++        self.base.y()
++    }
++
++    fn x_transformed(&self, width: i32) -> f64 {
++        self.base.x_transformed(width)
++    }
++
++    fn y_transformed(&self, height: i32) -> f64 {
++        self.base.y_transformed(height)
++    }
++}
++
++impl TouchMotionEvent<AnlandInputBackend> for AnlandTouchMotionEvent {}
++
++#[derive(Debug, Clone, Copy)]
++pub struct AnlandTouchUpEvent {
++    pub base: AnlandEventBase,
++    pub slot: TouchSlot,
++}
++
++impl Event<AnlandInputBackend> for AnlandTouchUpEvent {
++    fn time(&self) -> u64 {
++        self.base.time()
++    }
++
++    fn device(&self) -> AnlandDevice {
++        self.base.device()
++    }
++}
++
++impl TouchEvent<AnlandInputBackend> for AnlandTouchUpEvent {
++    fn slot(&self) -> TouchSlot {
++        self.slot
++    }
++}
++
++impl TouchUpEvent<AnlandInputBackend> for AnlandTouchUpEvent {}
++
++#[derive(Debug, Clone, Copy)]
++pub struct AnlandTouchFrameEvent {
++    pub base: AnlandEventBase,
++}
++
++impl Event<AnlandInputBackend> for AnlandTouchFrameEvent {
++    fn time(&self) -> u64 {
++        self.base.time()
++    }
++
++    fn device(&self) -> AnlandDevice {
++        self.base.device()
++    }
++}
++
++impl TouchFrameEvent<AnlandInputBackend> for AnlandTouchFrameEvent {}
++
++#[derive(Debug, Clone, Copy)]
++enum AnlandTabletEventKind {
++    Axis,
++    Proximity(ProximityState),
++    Tip(TabletToolTipState),
++    Button { button: u32, state: ButtonState },
++}
++
++#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
++struct AnlandTabletAxes {
++    pressure: bool,
++    tilt_x: bool,
++    tilt_y: bool,
++    distance: bool,
++}
++
++#[derive(Debug, Clone, Copy)]
++pub struct AnlandTabletEvent {
++    output_id: Option<OutputId>,
++    previous: ffi::TabletSample,
++    current: ffi::TabletSample,
++    extent: (u32, u32),
++    kind: AnlandTabletEventKind,
++    axes: AnlandTabletAxes,
++    seat_button_count: u32,
++}
++
++impl Event<AnlandInputBackend> for AnlandTabletEvent {
++    fn time(&self) -> u64 {
++        u64::from(self.current.time_msec) * 1_000
++    }
++
++    fn device(&self) -> AnlandDevice {
++        AnlandDevice::tablet(self.current.device_id, self.output_id)
++    }
++}
++
++impl AbsolutePositionEvent<AnlandInputBackend> for AnlandTabletEvent {
++    fn x(&self) -> f64 {
++        f64::from(self.current.x)
++    }
++
++    fn y(&self) -> f64 {
++        f64::from(self.current.y)
++    }
++
++    fn x_transformed(&self, width: i32) -> f64 {
++        if self.extent.0 == 0 {
++            self.x()
++        } else {
++            self.x() * f64::from(width) / f64::from(self.extent.0)
++        }
++    }
++
++    fn y_transformed(&self, height: i32) -> f64 {
++        if self.extent.1 == 0 {
++            self.y()
++        } else {
++            self.y() * f64::from(height) / f64::from(self.extent.1)
++        }
++    }
++}
++
++impl TabletToolEvent<AnlandInputBackend> for AnlandTabletEvent {
++    fn tool(&self) -> TabletToolDescriptor {
++        let tool_type = match self.current.tool_type {
++            ffi::TABLET_TOOL_PEN => TabletToolType::Pen,
++            ffi::TABLET_TOOL_ERASER => TabletToolType::Eraser,
++            _ => TabletToolType::Unknown,
++        };
++        let mut capabilities = TabletToolCapabilities::empty();
++        if self.current.capabilities & ffi::TABLET_CAP_PRESSURE != 0 {
++            capabilities |= TabletToolCapabilities::PRESSURE;
++        }
++        if self.current.capabilities & ffi::TABLET_CAP_TILT != 0 {
++            capabilities |= TabletToolCapabilities::TILT;
++        }
++        if self.current.capabilities & ffi::TABLET_CAP_DISTANCE != 0 {
++            capabilities |= TabletToolCapabilities::DISTANCE;
++        }
++        TabletToolDescriptor {
++            tool_type,
++            hardware_serial: (self.output_id.map_or(0, OutputId::get) << 32)
++                | u64::from(self.current.tool_id),
++            hardware_id_wacom: 0,
++            capabilities,
++        }
++    }
++
++    fn delta_x(&self) -> f64 {
++        f64::from(self.current.x - self.previous.x)
++    }
++
++    fn delta_y(&self) -> f64 {
++        f64::from(self.current.y - self.previous.y)
++    }
++
++    fn distance(&self) -> f64 {
++        f64::from(self.current.distance)
++    }
++
++    fn distance_has_changed(&self) -> bool {
++        self.axes.distance
++    }
++
++    fn pressure(&self) -> f64 {
++        f64::from(self.current.pressure)
++    }
++
++    fn pressure_has_changed(&self) -> bool {
++        self.axes.pressure
++    }
++
++    fn slider_position(&self) -> f64 {
++        0.
++    }
++    fn slider_has_changed(&self) -> bool {
++        false
++    }
++
++    fn tilt_x(&self) -> f64 {
++        f64::from(self.current.tilt_x)
++    }
++
++    fn tilt_x_has_changed(&self) -> bool {
++        self.axes.tilt_x
++    }
++
++    fn tilt_y(&self) -> f64 {
++        f64::from(self.current.tilt_y)
++    }
++
++    fn tilt_y_has_changed(&self) -> bool {
++        self.axes.tilt_y
++    }
++
++    fn rotation(&self) -> f64 {
++        0.
++    }
++    fn rotation_has_changed(&self) -> bool {
++        false
++    }
++    fn wheel_delta(&self) -> f64 {
++        0.
++    }
++    fn wheel_delta_discrete(&self) -> i32 {
++        0
++    }
++    fn wheel_has_changed(&self) -> bool {
++        false
++    }
++}
++
++impl TabletToolAxisEvent<AnlandInputBackend> for AnlandTabletEvent {}
++
++impl TabletToolProximityEvent<AnlandInputBackend> for AnlandTabletEvent {
++    fn state(&self) -> ProximityState {
++        match self.kind {
++            AnlandTabletEventKind::Proximity(state) => state,
++            _ => unreachable!("non-proximity tablet event"),
++        }
++    }
++}
++
++impl TabletToolTipEvent<AnlandInputBackend> for AnlandTabletEvent {
++    fn tip_state(&self) -> TabletToolTipState {
++        match self.kind {
++            AnlandTabletEventKind::Tip(state) => state,
++            _ => unreachable!("non-tip tablet event"),
++        }
++    }
++}
++
++impl TabletToolButtonEvent<AnlandInputBackend> for AnlandTabletEvent {
++    fn button(&self) -> u32 {
++        match self.kind {
++            AnlandTabletEventKind::Button { button, .. } => button,
++            _ => unreachable!("non-button tablet event"),
++        }
++    }
++
++    fn seat_button_count(&self) -> u32 {
++        self.seat_button_count
++    }
++
++    fn button_state(&self) -> ButtonState {
++        match self.kind {
++            AnlandTabletEventKind::Button { state, .. } => state,
++            _ => unreachable!("non-button tablet event"),
++        }
++    }
++}
++
++#[derive(Debug)]
++pub struct AnlandInputBackend {
++    pub output_id: Option<OutputId>,
++    pub native_w: u32,
++    pub native_h: u32,
++    pub scale: f64,
++    pub time_offset: u64,
++    consumer_device_announced: bool,
++    touch_slots: BTreeMap<i32, u32>,
++    tablet_devices: BTreeSet<u32>,
++    tablet_tools: BTreeMap<u32, ffi::TabletSample>,
++    pending_events: VecDeque<smithay::backend::input::InputEvent<AnlandInputBackend>>,
++}
++
++impl Default for AnlandInputBackend {
++    fn default() -> Self {
++        Self {
++            output_id: None,
++            native_w: 0,
++            native_h: 0,
++            scale: 1.0,
++            time_offset: 0,
++            consumer_device_announced: false,
++            touch_slots: BTreeMap::new(),
++            tablet_devices: BTreeSet::new(),
++            tablet_tools: BTreeMap::new(),
++            pending_events: VecDeque::new(),
++        }
++    }
++}
++
++impl AnlandInputBackend {
++    pub fn new(native_w: u32, native_h: u32) -> Self {
++        Self {
++            native_w,
++            native_h,
++            ..Self::default()
++        }
++    }
++
++    pub(super) fn queue_consumer_device_added(&mut self) {
++        if self.consumer_device_announced {
++            return;
++        }
++        self.pending_events
++            .push_back(smithay::backend::input::InputEvent::DeviceAdded {
++                device: AnlandDevice::consumer(self.output_id),
++            });
++        self.consumer_device_announced = true;
++    }
++
++    pub fn pop_pending(&mut self) -> Option<smithay::backend::input::InputEvent<Self>> {
++        self.pending_events.pop_front()
++    }
++
++    pub fn queue_tablet_releases(&mut self) {
++        let time_msec = monotonic_time().as_millis() as u32;
++        let tools = self.tablet_tools.values().copied().collect::<Vec<_>>();
++        for previous in tools {
++            if previous.flags & ffi::TABLET_FLAG_PROXIMITY == 0 {
++                continue;
++            }
++            let mut current = previous;
++            current.flags = ffi::TABLET_FLAG_CANCELED;
++            current.buttons = 0;
++            current.pressure = 0.;
++            current.time_msec = time_msec;
++            self.enqueue_tablet_frame(previous, current);
++        }
++        let devices = std::mem::take(&mut self.tablet_devices);
++        self.tablet_tools.clear();
++        for device_id in devices {
++            self.pending_events
++                .push_back(smithay::backend::input::InputEvent::DeviceRemoved {
++                    device: AnlandDevice::tablet(device_id, self.output_id),
++                });
++        }
++    }
++
++    fn enqueue_tablet_frame(
++        &mut self,
++        _assembler_previous: ffi::TabletSample,
++        current: ffi::TabletSample,
++    ) {
++        let previous =
++            self.tablet_tools
++                .get(&current.tool_id)
++                .copied()
++                .unwrap_or(ffi::TabletSample {
++                    tool_id: current.tool_id,
++                    tool_type: current.tool_type,
++                    capabilities: current.capabilities,
++                    device_id: current.device_id,
++                    ..ffi::TabletSample::default()
++                });
++        let device_id = current.device_id;
++        if self.tablet_devices.insert(device_id) {
++            self.pending_events
++                .push_back(smithay::backend::input::InputEvent::DeviceAdded {
++                    device: AnlandDevice::tablet(device_id, self.output_id),
++                });
++        }
++
++        let was_in_proximity = previous.flags & ffi::TABLET_FLAG_PROXIMITY != 0;
++        let is_in_proximity = current.flags & ffi::TABLET_FLAG_PROXIMITY != 0;
++        let was_tip_down = previous.flags & ffi::TABLET_FLAG_TIP_DOWN != 0;
++        let is_tip_down = current.flags & ffi::TABLET_FLAG_TIP_DOWN != 0;
++        let axes_changed = Self::tablet_axes(previous, current, false);
++        let proximity_in = is_in_proximity && !was_in_proximity;
++
++        if proximity_in {
++            self.push_tablet_event(
++                previous,
++                current,
++                AnlandTabletEventKind::Proximity(ProximityState::In),
++                Self::tablet_axes(previous, current, true),
++                0,
++            );
++        } else if is_in_proximity
++            && axes_changed != AnlandTabletAxes::default()
++            && was_tip_down == is_tip_down
++        {
++            self.push_tablet_event(
++                previous,
++                current,
++                AnlandTabletEventKind::Axis,
++                axes_changed,
++                0,
++            );
++        }
++
++        if was_tip_down != is_tip_down {
++            let axes = if proximity_in {
++                AnlandTabletAxes::default()
++            } else {
++                axes_changed
++            };
++            self.push_tablet_event(
++                previous,
++                current,
++                AnlandTabletEventKind::Tip(if is_tip_down {
++                    TabletToolTipState::Down
++                } else {
++                    TabletToolTipState::Up
++                }),
++                axes,
++                0,
++            );
++        }
++
++        let previous_buttons = previous.buttons;
++        let current_buttons = if is_in_proximity { current.buttons } else { 0 };
++        let other_button_count = self
++            .tablet_tools
++            .iter()
++            .filter(|(tool_id, _)| **tool_id != current.tool_id)
++            .map(|(_, sample)| sample.buttons.count_ones())
++            .sum::<u32>();
++        let mut buttons_after = previous_buttons;
++        for (bit, button) in [
++            (ffi::TABLET_BUTTON_PRIMARY, 0x14b),
++            (ffi::TABLET_BUTTON_SECONDARY, 0x14c),
++        ] {
++            let was_pressed = previous_buttons & bit != 0;
++            let is_pressed = current_buttons & bit != 0;
++            if was_pressed != is_pressed {
++                if is_pressed {
++                    buttons_after |= bit;
++                } else {
++                    buttons_after &= !bit;
++                }
++                self.push_tablet_event(
++                    previous,
++                    current,
++                    AnlandTabletEventKind::Button {
++                        button,
++                        state: if is_pressed {
++                            ButtonState::Pressed
++                        } else {
++                            ButtonState::Released
++                        },
++                    },
++                    AnlandTabletAxes::default(),
++                    other_button_count + buttons_after.count_ones(),
++                );
++            }
++        }
++
++        if was_in_proximity && !is_in_proximity {
++            self.push_tablet_event(
++                previous,
++                current,
++                AnlandTabletEventKind::Proximity(ProximityState::Out),
++                AnlandTabletAxes::default(),
++                0,
++            );
++        }
++        self.tablet_tools.insert(current.tool_id, current);
++    }
++
++    fn tablet_axes(
++        previous: ffi::TabletSample,
++        current: ffi::TabletSample,
++        force: bool,
++    ) -> AnlandTabletAxes {
++        AnlandTabletAxes {
++            pressure: current.capabilities & ffi::TABLET_CAP_PRESSURE != 0
++                && (force || previous.pressure != current.pressure),
++            tilt_x: current.capabilities & ffi::TABLET_CAP_TILT != 0
++                && (force || previous.tilt_x != current.tilt_x),
++            tilt_y: current.capabilities & ffi::TABLET_CAP_TILT != 0
++                && (force || previous.tilt_y != current.tilt_y),
++            distance: current.capabilities & ffi::TABLET_CAP_DISTANCE != 0
++                && (force || previous.distance != current.distance),
++        }
++    }
++
++    fn push_tablet_event(
++        &mut self,
++        previous: ffi::TabletSample,
++        current: ffi::TabletSample,
++        kind: AnlandTabletEventKind,
++        axes: AnlandTabletAxes,
++        seat_button_count: u32,
++    ) {
++        let event = AnlandTabletEvent {
++            output_id: self.output_id,
++            previous,
++            current,
++            extent: (self.native_w, self.native_h),
++            kind,
++            axes,
++            seat_button_count,
++        };
++        use smithay::backend::input::InputEvent as I;
++        self.pending_events.push_back(match kind {
++            AnlandTabletEventKind::Axis => I::TabletToolAxis { event },
++            AnlandTabletEventKind::Proximity(_) => I::TabletToolProximity { event },
++            AnlandTabletEventKind::Tip(_) => I::TabletToolTip { event },
++            AnlandTabletEventKind::Button { .. } => I::TabletToolButton { event },
++        });
++    }
++
++    pub fn touch_releases(&self) -> Vec<ffi::InputEvent> {
++        if self.touch_slots.is_empty() {
++            return Vec::new();
++        }
++        let mut events: Vec<_> = self
++            .touch_slots
++            .keys()
++            .map(|&pointer_id| ffi::InputEvent {
++                type_: ffi::INPUT_TYPE_TOUCH,
++                pointer_id,
++                action: ffi::INPUT_ACTION_UP,
++                ..Default::default()
++            })
++            .collect();
++        events.push(ffi::InputEvent {
++            type_: ffi::INPUT_TYPE_TOUCH_FRAME,
++            ..Default::default()
++        });
++        events
++    }
++
++    fn base(&self, x: f64, y: f64) -> AnlandEventBase {
++        let now = monotonic_time().as_micros() as u64;
++        AnlandEventBase {
++            output_id: self.output_id,
++            time_usec: now.saturating_sub(self.time_offset),
++            native_w: self.native_w,
++            native_h: self.native_h,
++            x,
++            y,
++        }
++    }
++}
++
++impl InputBackend for AnlandInputBackend {
++    type Device = AnlandDevice;
++    type KeyboardKeyEvent = AnlandKeyboardKeyEvent;
++    type PointerAxisEvent = AnlandPointerAxisEvent;
++    type PointerButtonEvent = AnlandPointerButtonEvent;
++    type PointerMotionEvent = AnlandPointerMotionEvent;
++    type PointerMotionAbsoluteEvent = AnlandPointerMotionAbsoluteEvent;
++    type GestureSwipeBeginEvent = smithay::backend::input::UnusedEvent;
++    type GestureSwipeUpdateEvent = smithay::backend::input::UnusedEvent;
++    type GestureSwipeEndEvent = smithay::backend::input::UnusedEvent;
++    type GesturePinchBeginEvent = smithay::backend::input::UnusedEvent;
++    type GesturePinchUpdateEvent = smithay::backend::input::UnusedEvent;
++    type GesturePinchEndEvent = smithay::backend::input::UnusedEvent;
++    type GestureHoldBeginEvent = smithay::backend::input::UnusedEvent;
++    type GestureHoldEndEvent = smithay::backend::input::UnusedEvent;
++    type TouchDownEvent = AnlandTouchDownEvent;
++    type TouchUpEvent = AnlandTouchUpEvent;
++    type TouchMotionEvent = AnlandTouchMotionEvent;
++    type TouchCancelEvent = smithay::backend::input::UnusedEvent;
++    type TouchFrameEvent = AnlandTouchFrameEvent;
++    type TabletToolAxisEvent = AnlandTabletEvent;
++    type TabletToolProximityEvent = AnlandTabletEvent;
++    type TabletToolTipEvent = AnlandTabletEvent;
++    type TabletToolButtonEvent = AnlandTabletEvent;
++    type SwitchToggleEvent = smithay::backend::input::UnusedEvent;
++    type SpecialEvent = ();
++}
++
++pub fn translate(
++    backend: &mut AnlandInputBackend,
++    raw: &ffi::InputEvent,
++    pointer_constrained: bool,
++) -> Option<smithay::backend::input::InputEvent<AnlandInputBackend>> {
++    use smithay::backend::input::{ButtonState, InputEvent as I, KeyState};
++
++    if raw.type_ == ffi::INPUT_TYPE_TABLET_FRAME {
++        backend.enqueue_tablet_frame(raw.tablet_previous, raw.tablet_current);
++        return backend.pop_pending();
++    }
++
++    let base = |x: f64, y: f64| backend.base(x, y);
++
++    match raw.type_ {
++        ffi::INPUT_TYPE_KEY => Some(I::Keyboard {
++            event: AnlandKeyboardKeyEvent {
++                base: base(0., 0.),
++                keycode: raw.code.max(0) as u32,
++                state: if raw.action == ffi::INPUT_ACTION_DOWN {
++                    KeyState::Pressed
++                } else {
++                    KeyState::Released
++                },
++            },
++        }),
++        ffi::INPUT_TYPE_POINTER_MOTION if !pointer_constrained => {
++            if !raw.x.is_finite() || !raw.y.is_finite() {
++                return None;
++            }
++            Some(I::PointerMotionAbsolute {
++                event: AnlandPointerMotionAbsoluteEvent(base(f64::from(raw.x), f64::from(raw.y))),
++            })
++        }
++        ffi::INPUT_TYPE_POINTER_MOTION | ffi::INPUT_TYPE_POINTER_RELATIVE => {
++            if !raw.dx.is_finite() || !raw.dy.is_finite() {
++                return None;
++            }
++            let scale = if backend.scale.is_finite() && backend.scale > 0. {
++                backend.scale
++            } else {
++                1.
++            };
++            Some(I::PointerMotion {
++                event: AnlandPointerMotionEvent {
++                    base: base(f64::from(raw.x), f64::from(raw.y)),
++                    dx: f64::from(raw.dx) / scale,
++                    dy: f64::from(raw.dy) / scale,
++                },
++            })
++        }
++        ffi::INPUT_TYPE_POINTER_BUTTON => Some(I::PointerButton {
++            event: AnlandPointerButtonEvent {
++                base: base(0., 0.),
++                button: raw.code as u32,
++                state: if raw.action != 0 {
++                    ButtonState::Pressed
++                } else {
++                    ButtonState::Released
++                },
++            },
++        }),
++        ffi::INPUT_TYPE_POINTER_AXIS => Some(I::PointerAxis {
++            event: AnlandPointerAxisEvent {
++                base: base(0., 0.),
++                axis: raw.code as u32,
++                value: f64::from(raw.value),
++                discrete: raw.discrete,
++            },
++        }),
++        ffi::INPUT_TYPE_TOUCH => {
++            static NEXT_SLOT: AtomicU32 = AtomicU32::new(1);
++            let pointer_id = raw.pointer_id.max(0);
++            let slot = match raw.action {
++                ffi::INPUT_ACTION_DOWN => {
++                    if backend.touch_slots.contains_key(&pointer_id) {
++                        return None;
++                    }
++                    let slot = NEXT_SLOT.fetch_add(1, Ordering::Relaxed);
++                    backend.touch_slots.insert(pointer_id, slot);
++                    slot
++                }
++                ffi::INPUT_ACTION_MOVE => *backend.touch_slots.get(&pointer_id)?,
++                ffi::INPUT_ACTION_UP => backend.touch_slots.remove(&pointer_id)?,
++                _ => return None,
++            };
++            let slot = TouchSlot::from(Some(slot));
++            let base = |x: f64, y: f64| backend.base(x, y);
++            match raw.action {
++                ffi::INPUT_ACTION_DOWN => Some(I::TouchDown {
++                    event: AnlandTouchDownEvent {
++                        base: base(f64::from(raw.x), f64::from(raw.y)),
++                        slot,
++                    },
++                }),
++                ffi::INPUT_ACTION_MOVE => Some(I::TouchMotion {
++                    event: AnlandTouchMotionEvent {
++                        base: base(f64::from(raw.x), f64::from(raw.y)),
++                        slot,
++                    },
++                }),
++                ffi::INPUT_ACTION_UP => Some(I::TouchUp {
++                    event: AnlandTouchUpEvent {
++                        base: base(f64::from(raw.x), f64::from(raw.y)),
++                        slot,
++                    },
++                }),
++                _ => None,
++            }
++        }
++        ffi::INPUT_TYPE_TOUCH_FRAME => Some(I::TouchFrame {
++            event: AnlandTouchFrameEvent { base: base(0., 0.) },
++        }),
++        _ => None,
++    }
++}
+diff --git a/src/backend/anland/mod.rs b/src/backend/anland/mod.rs
+new file mode 100644
+index 0000000..1013e3e
+--- /dev/null
++++ b/src/backend/anland/mod.rs
+@@ -0,0 +1,1774 @@
++// SPDX-License-Identifier: GPL-3.0-only
++//! Anland backend: renders cosmic-comp directly into the Android consumer's dmabufs.
++
++pub mod client;
++pub use client::ffi;
++mod clipboard;
++pub mod frame_state;
++pub mod input;
++mod text_keyboard;
++
++use std::borrow::BorrowMut;
++use std::cell::RefCell;
++use std::collections::{BTreeMap, VecDeque};
++use std::mem;
++use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
++use std::sync::Arc;
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::time::{Duration, Instant};
++
++use anyhow::{Context as _, Result, anyhow};
++use cosmic_comp_config::output::comp::OutputConfig;
++use smithay::backend::allocator::dmabuf::{Dmabuf, DmabufFlags};
++use smithay::backend::allocator::{Fourcc, Modifier};
++use smithay::backend::drm::{DrmNode, NodeType};
++use smithay::backend::egl::native::EGLSurfacelessDisplay;
++use smithay::backend::egl::{EGLContext, EGLDevice, EGLDisplay};
++use smithay::backend::input::InputEvent as SeatInputEvent;
++use smithay::backend::renderer::damage::{OutputDamageTracker, RenderOutputResult};
++use smithay::backend::renderer::glow::GlowRenderer;
++use smithay::backend::renderer::{Bind, ImportDma};
++use smithay::desktop::layer_map_for_output;
++use smithay::output::{Mode, Output, PhysicalProperties, Scale, Subpixel};
++use smithay::reexports::calloop::EventLoop;
++use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
++use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
++use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
++use smithay::reexports::wayland_server::{DisplayHandle, Resource};
++use smithay::utils::{Serial, Size, Transform};
++use smithay::wayland::dmabuf::DmabufFeedbackBuilder;
++use smithay::wayland::input_method::InputMethodSeat;
++use smithay::wayland::pointer_constraints::with_pointer_constraint;
++use smithay::wayland::presentation::Refresh;
++use smithay::wayland::seat::WaylandFocus;
++use smithay::wayland::selection::data_device::{
++    request_data_device_client_selection, set_data_device_selection,
++};
++use smithay::wayland::text_input::TextInputSeat;
++use tracing::{debug, error, info, warn};
++
++use super::render::{self, ScreenFilterStorage, init_shaders};
++use crate::config::ScreenFilter;
++use crate::input::InputBackendId;
++use crate::state::{BackendData, Common, State};
++use crate::wayland::handlers::selection::CompSelectionUserData;
++use crate::wayland::protocols::drm::WlDrmState;
++
++const POLL_INTERVAL: Duration = Duration::from_millis(1);
++const MAX_RECONNECT_INTERVAL: Duration = Duration::from_millis(64);
++const DISPLAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
++const INPUT_BATCH: usize = 64;
++const SIZE_STABILITY_DURATION: Duration = Duration::from_millis(500);
++const SIZE_ADAPT_COOLDOWN: Duration = Duration::from_millis(500);
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
++pub struct OutputId(u64);
++
++impl OutputId {
++    pub fn next() -> Self {
++        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
++        Self(NEXT_ID.fetch_add(1, Ordering::Relaxed))
++    }
++
++    pub fn get(self) -> u64 {
++        self.0
++    }
++}
++
++fn next_poll_interval(current: Duration, busy: bool) -> Duration {
++    if busy {
++        POLL_INTERVAL
++    } else {
++        current.saturating_mul(2).min(MAX_RECONNECT_INTERVAL)
++    }
++}
++
++fn duration_to_micros(duration: Duration) -> u64 {
++    duration.as_micros().min(u128::from(u64::MAX)) as u64
++}
++
++fn protocol_format_to_fourcc(format: u32) -> Option<Fourcc> {
++    match format {
++        1 => Some(Fourcc::Abgr8888),
++        2 => Some(Fourcc::Xbgr8888),
++        5 => Some(Fourcc::Argb8888),
++        _ => None,
++    }
++}
++
++fn egl_device_for_env() -> Option<EGLDevice> {
++    let env = std::env::var_os("ANLAND_DRM_DEVICE")
++        .map(|p| p.to_string_lossy().into_owned())
++        .filter(|p| !p.is_empty());
++
++    if let Ok(devices) = EGLDevice::enumerate() {
++        for dev in devices {
++            let matches = if let Some(ref desired) = env {
++                let drm_matches = dev
++                    .drm_device_path()
++                    .map(|p| p.to_string_lossy().into_owned() == *desired)
++                    .unwrap_or(false);
++                let render_matches = dev
++                    .render_device_path()
++                    .map(|p| p.to_string_lossy().into_owned() == *desired)
++                    .unwrap_or(false);
++                drm_matches || render_matches
++            } else {
++                true
++            };
++            if matches {
++                return Some(dev);
++            }
++        }
++    }
++
++    None
++}
++
++fn create_egl_display() -> Result<EGLDisplay> {
++    if let Some(device) = egl_device_for_env() {
++        match unsafe { EGLDisplay::new(device) } {
++            Ok(display) => {
++                info!("anland: created EGL display from a device");
++                return Ok(display);
++            }
++            Err(err) => {
++                warn!("anland: error creating EGL display from device, falling back: {err:?}");
++            }
++        }
++    }
++    let display = unsafe { EGLDisplay::new(EGLSurfacelessDisplay) }
++        .context("error creating EGL display (surfaceless)")?;
++    Ok(display)
++}
++
++#[derive(PartialEq, Eq)]
++struct TextFocus {
++    surface: WlSurface,
++    entered: Serial,
++}
++
++impl TextFocus {
++    fn current(common: &Common) -> Option<Self> {
++        let seat = common.shell.read().seats.last_active().clone();
++        let keyboard = seat.get_keyboard()?;
++        if common.shell.read().session_lock.is_some()
++            || keyboard.is_grabbed()
++            || seat.input_method().keyboard_grabbed()
++            || !keyboard.pressed_keys().is_empty()
++        {
++            return None;
++        }
++        let focus = keyboard.current_focus()?;
++        let surface = focus.wl_surface()?.into_owned();
++        surface.is_alive().then(|| {
++            Some(Self {
++                surface,
++                entered: keyboard.last_enter()?,
++            })
++        })?
++    }
++}
++
++fn focused_client_pid(common: &Common) -> i32 {
++    let seat = common.shell.read().seats.last_active().clone();
++    let pid = seat.get_keyboard().and_then(|keyboard| {
++        let focus = keyboard.current_focus()?;
++        let surface = focus.wl_surface()?;
++        let client = common.display_handle.get_client(surface.id()).ok()?;
++        client
++            .get_credentials(&common.display_handle)
++            .ok()
++            .map(|c| c.pid)
++    });
++    pid.filter(|pid| *pid > 0)
++        .unwrap_or_else(|| std::process::id() as i32)
++}
++
++fn pointer_capture_active(common: &Common) -> bool {
++    let seat = common.shell.read().seats.last_active().clone();
++    let Some(pointer) = seat.get_pointer() else {
++        return false;
++    };
++    let Some(focus) = pointer.current_focus() else {
++        return false;
++    };
++    let Some(surface) = focus.wl_surface() else {
++        return false;
++    };
++    with_pointer_constraint(surface.as_ref(), &pointer, |constraint| {
++        constraint.is_some_and(|c| c.is_active())
++    })
++}
++
++fn pending_size_is_stable(
++    pending: &mut Option<(i32, i32, u64)>,
++    observed: (i32, i32),
++    now_usec: u64,
++    stability: Duration,
++) -> bool {
++    match pending {
++        Some((width, height, since)) if (*width, *height) == observed => {
++            now_usec.saturating_sub(*since) >= duration_to_micros(stability)
++        }
++        _ => {
++            *pending = Some((observed.0, observed.1, now_usec));
++            false
++        }
++    }
++}
++
++struct AnlandOutput {
++    id: OutputId,
++    client: client::Client,
++    direct: bool,
++    frame_state: frame_state::FrameState,
++    session_generation: Option<u64>,
++    screen_w: u32,
++    screen_h: u32,
++    screen_refresh: u32,
++    output: Option<Output>,
++    damage_tracker: Option<OutputDamageTracker>,
++    screen_filter_state: ScreenFilterStorage,
++    input_backend: input::AnlandInputBackend,
++    pending_input_releases: VecDeque<ffi::InputEvent>,
++    pending_size: Option<(i32, i32, u64)>,
++    size_adapt_cooldown_until: u64,
++    frame_seq: u64,
++    dirty: bool,
++    buffer_last_rendered_frame: [u64; ffi::MAX_BUFS],
++    consumer_dmabufs: [Option<Dmabuf>; ffi::MAX_BUFS],
++}
++
++impl std::fmt::Debug for AnlandOutput {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.debug_struct("AnlandOutput")
++            .field("id", &self.id)
++            .field("screen_w", &self.screen_w)
++            .field("screen_h", &self.screen_h)
++            .field("dirty", &self.dirty)
++            .finish()
++    }
++}
++
++struct ExternalDisplay {
++    serial: u32,
++    announcement: u16,
++    connector: u32,
++    mode: ffi::Output,
++    deadline: Instant,
++    session: Option<AnlandOutput>,
++}
++
++impl std::fmt::Debug for ExternalDisplay {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.debug_struct("ExternalDisplay")
++            .field("serial", &self.serial)
++            .field("connector", &self.connector)
++            .finish()
++    }
++}
++
++pub struct AnlandState {
++    primary: AnlandOutput,
++    external_displays: BTreeMap<u32, ExternalDisplay>,
++    retiring: Vec<AnlandOutput>,
++    display_serial: u32,
++    display_response: Option<(ffi::InputEvent, Instant)>,
++    seat_input: input::SeatInput,
++    socket_path: String,
++    sent_scheduling_pid: Option<i32>,
++    sent_capture_mouse: Option<bool>,
++    pending_text: Option<(TextFocus, String)>,
++    text_keyboard: Option<(TextFocus, text_keyboard::TextKeyboard)>,
++    compositor_ime_enabled: bool,
++    _egl: EGLDisplay,
++    pub renderer: GlowRenderer,
++    pub render_node: Option<DrmNode>,
++    selection_tx: std::sync::mpsc::SyncSender<()>,
++    selection_rx: std::sync::mpsc::Receiver<()>,
++    clipboard_tx: std::sync::mpsc::SyncSender<clipboard::ReadResult>,
++    clipboard_rx: std::sync::mpsc::Receiver<clipboard::ReadResult>,
++    selection_epoch: Arc<AtomicU64>,
++    clipboard_worker_running: bool,
++    clipboard_read_pending: bool,
++    disposed: bool,
++}
++
++impl std::fmt::Debug for AnlandState {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.debug_struct("AnlandState")
++            .field("primary", &self.primary)
++            .field("render_node", &self.render_node)
++            .finish()
++    }
++}
++
++unsafe impl Send for AnlandState {}
++
++impl AnlandState {
++    pub fn clipboard_selection_changed(&self) {
++        self.selection_epoch.fetch_add(1, Ordering::AcqRel);
++        let _ = self.selection_tx.try_send(());
++    }
++
++    pub fn schedule_render(&mut self, output: &Output) {
++        if let Some(session) = self.session_for_output_mut(output) {
++            session.dirty = true;
++        }
++    }
++
++    pub fn all_outputs(&self) -> Vec<Output> {
++        std::iter::once(&self.primary)
++            .chain(
++                self.external_displays
++                    .values()
++                    .filter_map(|d| d.session.as_ref()),
++            )
++            .filter_map(|s| s.output.clone())
++            .collect()
++    }
++
++    pub fn apply_config_for_outputs(&mut self, test_only: bool) -> Result<()> {
++        for session in std::iter::once(&mut self.primary).chain(
++            self.external_displays
++                .values_mut()
++                .filter_map(|d| d.session.as_mut()),
++        ) {
++            let Some(output) = session.output.as_ref() else {
++                continue;
++            };
++            let mut config = output
++                .user_data()
++                .get::<RefCell<OutputConfig>>()
++                .unwrap()
++                .borrow_mut();
++            let wanted = (session.screen_w as i32, session.screen_h as i32);
++            if config.mode.0 != wanted {
++                if !test_only {
++                    config.mode.0 = wanted;
++                }
++                return Err(anyhow!("Cannot set Anland window size"));
++            }
++            session.input_backend.scale = output.current_scale().fractional_scale();
++        }
++        Ok(())
++    }
++
++    pub fn update_screen_filter(&mut self, screen_filter: &ScreenFilter) -> Result<()> {
++        self.primary.screen_filter_state.filter = screen_filter.clone();
++        for d in self.external_displays.values_mut() {
++            if let Some(session) = d.session.as_mut() {
++                session.screen_filter_state.filter = screen_filter.clone();
++            }
++        }
++        Ok(())
++    }
++
++    fn session_for_output_mut(&mut self, output: &Output) -> Option<&mut AnlandOutput> {
++        std::iter::once(&mut self.primary)
++            .chain(
++                self.external_displays
++                    .values_mut()
++                    .filter_map(|d| d.session.as_mut()),
++            )
++            .find(|s| s.output.as_ref() == Some(output))
++    }
++
++    fn render_pending(&mut self, common: &mut Common) {
++        let renderer = &mut self.renderer;
++        self.primary.try_render(renderer, common);
++        for d in self.external_displays.values_mut() {
++            if let Some(session) = d.session.as_mut() {
++                session.try_render(renderer, common);
++            }
++        }
++    }
++
++    fn poll(&mut self, common: &mut Common) -> (bool, Vec<Output>) {
++        if !self.compositor_ime_enabled {
++            let seat = common.shell.read().seats.last_active().clone();
++            if !seat.input_method().has_instance() {
++                seat.text_input().set_compositor_input_method(true);
++            }
++            self.compositor_ime_enabled = true;
++        }
++
++        if let Err(err) = self.primary.client.pump() {
++            warn!("anland: presentation pump: {err}");
++        }
++        if !self.primary.client.connected() {
++            self.on_session_lost();
++            if !self.primary.client.daemon_alive() {
++                let _ = self.primary.client.reopen(&self.socket_path);
++            }
++            if self.primary.client.reconnect().is_ok() {
++                self.on_reconnect();
++            }
++        }
++
++        let mut layout_changed = self.primary.dispatch_scene(common);
++        let (ext_layout_changed, new_outputs) = self.poll_external_displays(common);
++        layout_changed |= ext_layout_changed;
++
++        if self.selection_rx.try_recv().is_ok() {
++            self.clipboard_read_pending = true;
++        }
++        if let Ok(result) = self.clipboard_rx.try_recv() {
++            self.clipboard_worker_running = false;
++            if self.primary.client.connected()
++                && self.primary.session_generation == Some(result.session)
++                && self.selection_epoch.load(Ordering::Acquire) == result.selection
++                && let Some(text) = result.text
++            {
++                let _ = self.primary.client.send_clipboard(text.as_bytes());
++            }
++        }
++        if self.clipboard_read_pending
++            && !self.clipboard_worker_running
++            && self.primary.client.connected()
++        {
++            self.clipboard_read_pending = false;
++            self.read_and_forward_clipboard(common);
++        }
++
++        self.sync_control_state(common);
++        (layout_changed, new_outputs)
++    }
++
++    fn on_output_layout_changed(state: &mut State) {
++        {
++            let mut shell = state.common.shell.write();
++            shell.workspaces.recalculate();
++        }
++        state.common.output_configuration_state.update();
++        state.common.update_xwayland_settings();
++        state.common.refresh();
++    }
++
++    fn sync_control_state(&mut self, common: &Common) {
++        if !self.primary.client.connected() {
++            return;
++        }
++
++        let wanted_pid = focused_client_pid(common);
++        if self.sent_scheduling_pid != Some(wanted_pid) {
++            if let Some(previous_pid) = self.sent_scheduling_pid
++                && previous_pid != wanted_pid
++                && let Err(err) = self
++                    .primary
++                    .client
++                    .scheduling(previous_pid, ffi::SCHED_FLAG_SETTREE)
++            {
++                warn!("anland: scheduling restore: {err}");
++                self.sent_scheduling_pid = None;
++                return;
++            }
++            let flags = ffi::SCHED_FLAG_SETTREE | ffi::SCHED_FLAG_ON;
++            match self.primary.client.scheduling(wanted_pid, flags) {
++                Ok(()) => self.sent_scheduling_pid = Some(wanted_pid),
++                Err(err) => {
++                    warn!("anland: scheduling promote: {err}");
++                    self.sent_scheduling_pid = None;
++                }
++            }
++        }
++
++        let capture_mouse = pointer_capture_active(common);
++        if self.sent_capture_mouse != Some(capture_mouse) {
++            match self.primary.client.set_consumer_var(
++                ffi::DEVICE_VAR_CAPTURE_MOUSE,
++                if capture_mouse { 1 } else { 0 },
++            ) {
++                Ok(()) => self.sent_capture_mouse = Some(capture_mouse),
++                Err(err) => {
++                    warn!("anland: pointer capture update: {err}");
++                    self.sent_capture_mouse = None;
++                }
++            }
++        }
++    }
++
++    fn on_session_lost(&mut self) {
++        self.sent_scheduling_pid = None;
++        self.sent_capture_mouse = None;
++        self.display_response = None;
++        if self.primary.session_generation.take().is_none() {
++            return;
++        }
++        let releases = self.seat_input.take_releases(self.primary.id);
++        self.primary.queue_input_releases(releases);
++        for display in mem::take(&mut self.external_displays).into_values() {
++            if let Some(session) = display.session {
++                self.retiring.push(session);
++            }
++        }
++        self.selection_epoch.fetch_add(1, Ordering::AcqRel);
++        self.clipboard_read_pending = false;
++        let _ = self.selection_rx.try_recv();
++        #[cfg(have_anland_audio)]
++        unsafe {
++            ffi::anland_audio_set_fd(-1);
++            ffi::anland_camera_clear();
++        }
++        self.primary.frame_state.reset(0);
++        self.pending_text = None;
++        self.text_keyboard = None;
++        self.primary.pending_size = None;
++        self.primary.size_adapt_cooldown_until = 0;
++        self.primary.dirty = true;
++        self.primary.consumer_dmabufs = [const { None }; ffi::MAX_BUFS];
++        self.primary.buffer_last_rendered_frame = [u64::MAX; ffi::MAX_BUFS];
++    }
++
++    fn on_reconnect(&mut self) {
++        let generation = self.primary.client.generation();
++        if generation == 0 {
++            self.primary.client.drop_session();
++            return;
++        }
++        if let Err(err) = self.primary.client.set_consumer_var(
++            ffi::DEVICE_VAR_EXTENDED_DISPLAY,
++            ffi::EXTENDED_DISPLAY_AVAILABLE,
++        ) {
++            warn!("anland: cannot advertise extended displays: {err}");
++            self.primary.client.drop_session();
++            return;
++        }
++        info!("anland: consumer session generation {generation}");
++        self.primary.session_generation = Some(generation);
++        self.primary.frame_state.reset(generation);
++        self.pending_text = None;
++        self.text_keyboard = None;
++        self.primary.buffer_last_rendered_frame = [u64::MAX; ffi::MAX_BUFS];
++        self.primary.consumer_dmabufs = [const { None }; ffi::MAX_BUFS];
++        self.primary.pending_size = None;
++        self.primary.size_adapt_cooldown_until = 0;
++        self.primary.dirty = true;
++        #[cfg(have_anland_audio)]
++        unsafe {
++            ffi::anland_audio_set_fd(self.primary.client.audio_fd());
++            let _ = self
++                .primary
++                .client
++                .request_resources(ffi::SERVICE_TYPE_CAMERA, None);
++        }
++    }
++
++    fn read_and_forward_clipboard(&mut self, common: &Common) {
++        let Some(session) = self.primary.session_generation else {
++            return;
++        };
++        let seat = common.shell.read().seats.last_active().clone();
++        let selection = self.selection_epoch.load(Ordering::Acquire);
++        let mut fds = [0; 2];
++        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
++            return;
++        }
++        let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
++        let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
++        let flags = unsafe { libc::fcntl(read_fd.as_raw_fd(), libc::F_GETFL) };
++        if flags < 0
++            || unsafe { libc::fcntl(read_fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) }
++                < 0
++        {
++            return;
++        }
++        if request_data_device_client_selection(&seat, "text/plain".to_string(), write_fd).is_err() {
++            return;
++        }
++        let tx = self.clipboard_tx.clone();
++        let epoch = self.selection_epoch.clone();
++        match std::thread::Builder::new()
++            .name("anland-clipboard".into())
++            .spawn(move || {
++                let text = clipboard::read_selection(read_fd, &epoch, selection);
++                let _ = tx.try_send(clipboard::ReadResult {
++                    selection,
++                    session,
++                    text,
++                });
++            }) {
++            Ok(_) => self.clipboard_worker_running = true,
++            Err(err) => warn!("anland: cannot start clipboard reader: {err}"),
++        }
++    }
++
++    fn commit_android_text(&mut self, common: &Common, text: &str) {
++        if text.is_empty()
++            || text.len() > 4000
++            || text.contains('\0')
++            || self.primary.session_generation.is_none()
++        {
++            return;
++        }
++        let seat = common.shell.read().seats.last_active().clone();
++        let handle = seat.text_input();
++        let mut delivered = false;
++        handle.with_active_text_input(|input, _surface| {
++            input.commit_string(Some(text.to_owned()));
++            delivered = true;
++        });
++        if delivered {
++            handle.done(false);
++        } else if let Some(focus) = TextFocus::current(common) {
++            self.pending_text = Some((focus, text.into()));
++        }
++    }
++
++    fn set_compositor_clipboard(&mut self, common: &Common, text: String) {
++        self.selection_epoch.fetch_add(1, Ordering::AcqRel);
++        self.clipboard_read_pending = false;
++        let _ = self.selection_rx.try_recv();
++        if text.is_empty() {
++            return;
++        }
++        let seat = common.shell.read().seats.last_active().clone();
++        set_data_device_selection(
++            &common.display_handle,
++            &seat,
++            vec!["text/plain".to_string()],
++            CompSelectionUserData::Anland(Arc::from(text.into_bytes())),
++        );
++    }
++
++    fn poll_input(
++        &mut self,
++        common: &mut Common,
++        layout_changed: &mut bool,
++    ) -> Option<SeatInputEvent<input::AnlandInputBackend>> {
++        if let Some(event) = self.primary.pending_input() {
++            return Some(event);
++        }
++        if !self.primary.client.connected() {
++            return None;
++        }
++        if self.display_response.is_some() && !self.read_display_response() {
++            return None;
++        }
++        let raw = match self.primary.client.poll_input() {
++            Ok(Some(event)) => event,
++            Ok(None) => return None,
++            Err(err) => {
++                warn!("anland: input: {err}");
++                self.primary.client.drop_session();
++                return None;
++            }
++        };
++        match raw.type_ {
++            ffi::INPUT_TYPE_DISPLAY_REFRESH => {
++                if self.primary.set_refresh(common, raw.refresh_mhz) {
++                    *layout_changed = true;
++                }
++            }
++            ffi::INPUT_TYPE_DISPLAY_EVENT => self.handle_display_event(common, raw.display),
++            ffi::INPUT_TYPE_CLIPBOARD | ffi::INPUT_TYPE_TEXT_INPUT => {
++                match self.primary.client.read_payload(raw.payload_size as usize) {
++                    Ok(bytes) if raw.type_ == ffi::INPUT_TYPE_CLIPBOARD => {
++                        if let Ok(text) = String::from_utf8(bytes) {
++                            self.set_compositor_clipboard(common, text);
++                        }
++                    }
++                    Ok(bytes) if raw.type_ == ffi::INPUT_TYPE_TEXT_INPUT => {
++                        if let Ok(text) = String::from_utf8(bytes) {
++                            self.commit_android_text(common, &text);
++                        } else {
++                            warn!("anland: invalid UTF-8 in text input");
++                        }
++                    }
++                    Err(err) => {
++                        warn!("anland: input payload: {err}");
++                        self.primary.client.drop_session();
++                    }
++                    _ => {}
++                }
++            }
++            ffi::INPUT_TYPE_RESOURCE | ffi::INPUT_TYPE_RESOURCE_INVALID => {
++                if raw.resource_type == ffi::SERVICE_TYPE_DISPLAY {
++                    self.display_response = Some((raw, Instant::now() + DISPLAY_CONNECT_TIMEOUT));
++                    self.read_display_response();
++                    return None;
++                }
++                if raw.fd_count == 0 {
++                    #[cfg(have_anland_audio)]
++                    if raw.resource_type == ffi::SERVICE_TYPE_CAMERA {
++                        unsafe { ffi::anland_camera_clear() };
++                    }
++                } else if raw.fd_count as usize > 9 {
++                    warn!("anland: invalid resource fd count: {}", raw.fd_count);
++                    #[cfg(have_anland_audio)]
++                    if raw.resource_type == ffi::SERVICE_TYPE_CAMERA {
++                        unsafe { ffi::anland_camera_clear() };
++                    }
++                    self.primary.client.drop_session();
++                    return None;
++                } else {
++                    match self.primary.client.read_fds(100) {
++                        Ok(Some(fds)) if fds.len() == raw.fd_count as usize => {
++                            #[cfg(have_anland_audio)]
++                            if raw.resource_type == ffi::SERVICE_TYPE_CAMERA {
++                                if raw.type_ == ffi::INPUT_TYPE_RESOURCE && fds.len() >= 2 {
++                                    use std::os::fd::IntoRawFd;
++                                    let mut fds = fds
++                                        .into_iter()
++                                        .map(|fd| fd.into_raw_fd())
++                                        .collect::<Vec<_>>();
++                                    unsafe {
++                                        ffi::anland_camera_set_resources(
++                                            fds[0],
++                                            fds.as_ptr().add(1),
++                                            (fds.len() - 1) as i32,
++                                        )
++                                    };
++                                    fds.clear();
++                                } else {
++                                    unsafe { ffi::anland_camera_clear() };
++                                }
++                            }
++                        }
++                        Ok(fds) => {
++                            drop(fds);
++                            warn!("anland: resource fd count does not match event header");
++                            #[cfg(have_anland_audio)]
++                            if raw.resource_type == ffi::SERVICE_TYPE_CAMERA {
++                                unsafe { ffi::anland_camera_clear() };
++                            }
++                            self.primary.client.drop_session();
++                        }
++                        Err(err) => {
++                            warn!("anland: resource fds: {err}");
++                            self.primary.client.drop_session();
++                        }
++                    }
++                }
++            }
++            _ => {
++                return self
++                    .primary
++                    .translate_input(common, &mut self.seat_input, &raw);
++            }
++        }
++        None
++    }
++
++    fn handle_display_event(&mut self, _common: &Common, event: ffi::DisplayEvent) {
++        if event.id == 0 {
++            return;
++        }
++        match event.action {
++            ffi::DISPLAY_EVENT_REMOVE => {
++                if self
++                    .external_displays
++                    .get(&event.id)
++                    .is_some_and(|display| display.announcement == event.announcement)
++                {
++                    self.remove_external_display(event.id);
++                }
++            }
++            ffi::DISPLAY_EVENT_UPDATE => {
++                if let Some(display) = self.external_displays.get_mut(&event.id)
++                    && display.announcement == event.announcement
++                    && (1..=i32::MAX as u32).contains(&event.refresh_mhz)
++                {
++                    display.mode.refresh_mhz = event.refresh_mhz;
++                }
++            }
++            ffi::DISPLAY_EVENT_ADD => {
++                if event.width == 0
++                    || event.height == 0
++                    || protocol_format_to_fourcc(u32::from(event.format)).is_none()
++                    || event.refresh_mhz > i32::MAX as u32
++                {
++                    return;
++                }
++                if self
++                    .external_displays
++                    .get(&event.id)
++                    .is_some_and(|display| display.announcement == event.announcement)
++                {
++                    return;
++                }
++                self.remove_external_display(event.id);
++                let connector = (1..)
++                    .find(|id| {
++                        self.external_displays
++                            .values()
++                            .all(|display| display.connector != *id)
++                    })
++                    .unwrap();
++                self.display_serial = self.display_serial.wrapping_add(1).max(1);
++                let args = [event.id, self.display_serial, u32::from(event.announcement)];
++                if let Err(err) = self
++                    .primary
++                    .client
++                    .request_resources(ffi::SERVICE_TYPE_DISPLAY, Some(args))
++                {
++                    warn!("anland: cannot request external display {}: {err}", event.id);
++                    self.primary.client.drop_session();
++                    return;
++                }
++                self.external_displays.insert(
++                    event.id,
++                    ExternalDisplay {
++                        serial: self.display_serial,
++                        announcement: event.announcement,
++                        connector,
++                        mode: ffi::Output {
++                            width: u32::from(event.width),
++                            height: u32::from(event.height),
++                            format: u32::from(event.format),
++                            refresh_mhz: if event.refresh_mhz == 0 {
++                                60_000
++                            } else {
++                                event.refresh_mhz
++                            },
++                        },
++                        deadline: Instant::now() + DISPLAY_CONNECT_TIMEOUT,
++                        session: None,
++                    },
++                );
++            }
++            _ => {}
++        }
++    }
++
++    fn read_display_response(&mut self) -> bool {
++        let Some((response, deadline)) = self.display_response else {
++            return true;
++        };
++        let fds = match response.fd_count {
++            0 => Vec::new(),
++            1..=9 => match self.primary.client.read_fds(0) {
++                Ok(Some(fds)) if fds.len() == response.fd_count as usize => fds,
++                Ok(None) if Instant::now() < deadline => return false,
++                _ => {
++                    self.primary.client.drop_session();
++                    return false;
++                }
++            },
++            _ => {
++                self.primary.client.drop_session();
++                return false;
++            }
++        };
++        self.display_response = None;
++        let id = response.resource_id;
++        let Some(display) = self.external_displays.get_mut(&id).filter(|display| {
++            display.serial == response.resource_serial && display.session.is_none()
++        }) else {
++            return true;
++        };
++        let fds = match fds.try_into() {
++            Ok(fds) if response.type_ == ffi::INPUT_TYPE_RESOURCE => fds,
++            _ => {
++                self.external_displays.remove(&id);
++                return true;
++            }
++        };
++        let mode = display.mode;
++        let name = format!("ANLAND-{}", display.connector);
++        match client::Client::open_direct(fds, mode, &name) {
++            Ok(client) => {
++                display.session = Some(AnlandOutput::new(
++                    client,
++                    mode.width,
++                    mode.height,
++                    mode.refresh_mhz,
++                    true,
++                ));
++            }
++            Err(err) => {
++                warn!("anland: external display {id}: {err}");
++                self.external_displays.remove(&id);
++            }
++        }
++        true
++    }
++
++    fn poll_external_displays(&mut self, common: &mut Common) -> (bool, Vec<Output>) {
++        let now = Instant::now();
++        let mut removed = Vec::new();
++        let mut new_outputs = Vec::new();
++        let mut layout_changed = false;
++        for (&id, display) in &mut self.external_displays {
++            let Some(session) = display.session.as_mut() else {
++                if now >= display.deadline {
++                    removed.push(id);
++                }
++                continue;
++            };
++            if session.output.is_none() {
++                if now >= display.deadline || !session.client.direct_peer_open() {
++                    removed.push(id);
++                    continue;
++                }
++                if session.client.reconnect().is_err() {
++                    continue;
++                }
++                let mode = display.mode;
++                let valid = session.client.output().is_ok_and(|actual| {
++                    (actual.width, actual.height, actual.format)
++                        == (mode.width, mode.height, mode.format)
++                });
++                let generation = session.client.generation();
++                if !valid || generation == 0 {
++                    removed.push(id);
++                    continue;
++                }
++                session.session_generation = Some(generation);
++                session.frame_state.reset(generation);
++                session.screen_refresh = mode.refresh_mhz;
++                let name = format!("ANLAND-{}", display.connector);
++                let output = session.create_output(&name, id.to_string());
++                new_outputs.push(output);
++                session.dirty = true;
++                info!("anland: external display {id} connected as {name}");
++            }
++            if let Err(err) = session.client.pump() {
++                debug!("anland: external display {id} pump: {err}");
++            }
++            if session.client.connected() {
++                if session.dispatch_scene(common) {
++                    layout_changed = true;
++                }
++            } else {
++                removed.push(id);
++            }
++        }
++        for id in removed {
++            self.remove_external_display(id);
++        }
++        (layout_changed, new_outputs)
++    }
++
++    fn remove_external_display(&mut self, id: u32) {
++        if let Some(session) = self
++            .external_displays
++            .remove(&id)
++            .and_then(|display| display.session)
++        {
++            self.retiring.push(session);
++        }
++    }
++
++    fn finish_removed_outputs(state: &mut State) {
++        let mut retiring = mem::take(&mut state.backend.anland().retiring);
++        if retiring.is_empty() {
++            return;
++        }
++        let mut events = Vec::new();
++        let mut removed_outputs = Vec::new();
++        {
++            let anland = state.backend.anland();
++            for session in &mut retiring {
++                let releases = anland.seat_input.take_releases(session.id);
++                session.queue_input_releases(releases);
++                while let Some(event) = session.pending_input() {
++                    events.push(event);
++                }
++                if let Some(output) = session.output.take() {
++                    removed_outputs.push(output);
++                }
++            }
++        }
++        for event in events {
++            state.process_input_event(event, InputBackendId::Normal);
++        }
++        for output in removed_outputs {
++            state
++                .common
++                .output_configuration_state
++                .remove_heads(std::iter::once(&output));
++            state.common.remove_output(&output);
++            info!(output = %output.name(), "anland: external display disconnected");
++        }
++    }
++
++    fn dispatch_external_input(state: &mut State) {
++        let mut events = Vec::new();
++        let mut layout_changed = false;
++        {
++            let anland = match &mut state.backend {
++                BackendData::Anland(a) => a,
++                _ => return,
++            };
++            let common = &mut state.common;
++            let ids: Vec<_> = anland.external_displays.keys().copied().collect();
++            for id in ids {
++                for _ in 0..INPUT_BATCH {
++                    let Some(event) = anland.poll_external_input(common, id, &mut layout_changed)
++                    else {
++                        break;
++                    };
++                    events.push(event);
++                }
++            }
++        }
++        if layout_changed {
++            Self::on_output_layout_changed(state);
++        }
++        for event in events {
++            state.process_input_event(event, InputBackendId::Normal);
++        }
++    }
++
++    fn poll_external_input(
++        &mut self,
++        common: &mut Common,
++        id: u32,
++        layout_changed: &mut bool,
++    ) -> Option<SeatInputEvent<input::AnlandInputBackend>> {
++        let session = self.external_displays.get_mut(&id)?.session.as_mut()?;
++        if session.output.is_none() || !session.client.connected() {
++            return None;
++        }
++        if let Some(event) = session.pending_input() {
++            return Some(event);
++        }
++        let raw = match session.client.poll_input() {
++            Ok(Some(event)) => event,
++            Ok(None) => return None,
++            Err(err) => {
++                debug!("anland: external display {id} input: {err}");
++                self.remove_external_display(id);
++                return None;
++            }
++        };
++        match raw.type_ {
++            ffi::INPUT_TYPE_DISPLAY_REFRESH => {
++                if session.set_refresh(common, raw.refresh_mhz) {
++                    *layout_changed = true;
++                }
++                None
++            }
++            ffi::INPUT_TYPE_CLIPBOARD
++            | ffi::INPUT_TYPE_TEXT_INPUT
++            | ffi::INPUT_TYPE_RESOURCE
++            | ffi::INPUT_TYPE_RESOURCE_INVALID
++            | ffi::INPUT_TYPE_DISPLAY_EVENT => {
++                self.remove_external_display(id);
++                None
++            }
++            _ => session.translate_input(common, &mut self.seat_input, &raw),
++        }
++    }
++
++    fn start_text_keyboard(state: &mut State) {
++        let Some((focus, text)) = state.backend.anland().pending_text.take() else {
++            return;
++        };
++        let seat = state.common.shell.read().seats.last_active().clone();
++        let Some(keyboard) = seat.get_keyboard() else {
++            return;
++        };
++        let Some(client) = state
++            .common
++            .display_handle
++            .get_client(focus.surface.id())
++            .ok()
++        else {
++            return;
++        };
++        let mods = keyboard.modifier_state().serialized;
++        let time_ms = input::monotonic_time().as_millis() as u32;
++        let result = keyboard.with_xkb_state(state, |context| {
++            let xkb = context.xkb().lock().unwrap();
++            text_keyboard::TextKeyboard::start(
++                keyboard.client_keyboards(&client).collect(),
++                unsafe { xkb.keymap() },
++                mods,
++                &text,
++                time_ms,
++            )
++        });
++        match result {
++            Ok(Some(injection)) => state.backend.anland().text_keyboard = Some((focus, injection)),
++            Ok(None) => (),
++            Err(error) => warn!(%error, "anland: cannot deliver committed text"),
++        }
++    }
++
++    fn advance_text_keyboard(state: &mut State) -> bool {
++        let Some((focus, mut injection)) = state.backend.anland().text_keyboard.take() else {
++            return false;
++        };
++        let seat = state.common.shell.read().seats.last_active().clone();
++        let mut editor_activated = false;
++        seat.text_input().with_active_text_input(|_, _| {
++            editor_activated = true;
++        });
++        let now = Instant::now();
++        let valid = !editor_activated && TextFocus::current(&state.common).as_ref() == Some(&focus);
++        let busy = if !valid {
++            injection.cancel(now)
++        } else if now >= injection.deadline() {
++            let time_ms = input::monotonic_time().as_millis() as u32;
++            injection.advance(now, time_ms)
++        } else {
++            true
++        };
++        if busy {
++            state.backend.anland().text_keyboard = Some((focus, injection));
++        }
++        busy
++    }
++}
++
++impl Drop for AnlandState {
++    fn drop(&mut self) {
++        if self.disposed {
++            return;
++        }
++        self.disposed = true;
++        self.selection_epoch.fetch_add(1, Ordering::AcqRel);
++        #[cfg(have_anland_audio)]
++        unsafe {
++            ffi::anland_audio_stop();
++            ffi::anland_camera_stop();
++        }
++    }
++}
++
++impl AnlandOutput {
++    fn new(client: client::Client, width: u32, height: u32, refresh: u32, direct: bool) -> Self {
++        let id = OutputId::next();
++        let mut input_backend = input::AnlandInputBackend::new(width, height);
++        input_backend.output_id = Some(id);
++        Self {
++            id,
++            client,
++            direct,
++            frame_state: frame_state::FrameState::new(),
++            session_generation: None,
++            screen_w: width,
++            screen_h: height,
++            screen_refresh: refresh,
++            output: None,
++            damage_tracker: None,
++            screen_filter_state: ScreenFilterStorage::default(),
++            input_backend,
++            pending_input_releases: VecDeque::new(),
++            pending_size: None,
++            size_adapt_cooldown_until: 0,
++            frame_seq: 0,
++            dirty: true,
++            buffer_last_rendered_frame: [u64::MAX; ffi::MAX_BUFS],
++            consumer_dmabufs: [const { None }; ffi::MAX_BUFS],
++        }
++    }
++
++    fn queue_input_releases(&mut self, releases: Vec<ffi::InputEvent>) {
++        self.input_backend.queue_tablet_releases();
++        self.client.reset_input();
++        self.pending_input_releases.extend(releases);
++        self.pending_input_releases
++            .extend(self.input_backend.touch_releases());
++    }
++
++    fn translate_input(
++        &mut self,
++        common: &Common,
++        seat_input: &mut input::SeatInput,
++        raw: &ffi::InputEvent,
++    ) -> Option<SeatInputEvent<input::AnlandInputBackend>> {
++        if !seat_input.track(self.id, raw) {
++            return None;
++        }
++        let pointer_constrained =
++            raw.type_ == ffi::INPUT_TYPE_POINTER_MOTION && pointer_capture_active(common);
++        input::translate(&mut self.input_backend, raw, pointer_constrained)
++    }
++
++    fn pending_input(&mut self) -> Option<SeatInputEvent<input::AnlandInputBackend>> {
++        if let Some(event) = self.input_backend.pop_pending() {
++            return Some(event);
++        }
++        while let Some(release) = self.pending_input_releases.pop_front() {
++            if let Some(event) = input::translate(&mut self.input_backend, &release, false) {
++                return Some(event);
++            }
++        }
++        None
++    }
++
++    fn create_output(&mut self, connector: &str, serial: String) -> Output {
++        let output = Output::new(
++            connector.to_owned(),
++            PhysicalProperties {
++                size: (0, 0).into(),
++                subpixel: Subpixel::Unknown,
++                make: "COSMIC".to_string(),
++                model: connector.to_owned(),
++                serial_number: serial,
++            },
++        );
++        let mode = Mode {
++            size: Size::from((self.screen_w as i32, self.screen_h as i32)),
++            refresh: self.screen_refresh as i32,
++        };
++        output.add_mode(mode);
++        output.set_preferred(mode);
++        output.change_current_state(
++            Some(mode),
++            Some(Transform::Normal),
++            Some(Scale::Integer(1)),
++            Some((0, 0).into()),
++        );
++        output.user_data().insert_if_missing(|| {
++            RefCell::new(OutputConfig {
++                mode: ((self.screen_w as i32, self.screen_h as i32), None),
++                ..Default::default()
++            })
++        });
++        output.user_data().insert_if_missing(|| self.id);
++        self.output = Some(output.clone());
++        self.damage_tracker = Some(OutputDamageTracker::from_output(&output));
++        self.input_backend.scale = output.current_scale().fractional_scale();
++        output
++    }
++
++    fn set_refresh(&mut self, common: &mut Common, refresh: u32) -> bool {
++        self.update_output_mode(common, self.screen_w as i32, self.screen_h as i32, refresh)
++    }
++
++    fn update_output_mode(&mut self, common: &mut Common, w: i32, h: i32, refresh: u32) -> bool {
++        let Some(output) = self.output.clone() else {
++            return false;
++        };
++        if w <= 0 || h <= 0 {
++            return false;
++        }
++        let refresh = if refresh > 0 && refresh <= i32::MAX as u32 {
++            refresh
++        } else {
++            self.screen_refresh
++        };
++        let size_changed = self.screen_w != w as u32 || self.screen_h != h as u32;
++        let refresh_changed = self.screen_refresh != refresh;
++        if !size_changed && !refresh_changed {
++            return false;
++        }
++        info!("anland: output changed to {w}x{h} @ {refresh} mHz");
++        self.screen_w = w as u32;
++        self.screen_h = h as u32;
++        self.screen_refresh = refresh;
++        self.input_backend.native_w = self.screen_w;
++        self.input_backend.native_h = self.screen_h;
++
++        let mode = Mode {
++            size: Size::from((w, h)),
++            refresh: self.screen_refresh as i32,
++        };
++        {
++            let mut config = output
++                .user_data()
++                .get::<RefCell<OutputConfig>>()
++                .unwrap()
++                .borrow_mut();
++            config.mode.0 = (w, h);
++        }
++        if let Some(old_mode) = output.current_mode() {
++            output.delete_mode(old_mode);
++        }
++        output.add_mode(mode);
++        output.change_current_state(Some(mode), None, None, None);
++        output.set_preferred(mode);
++        self.input_backend.scale = output.current_scale().fractional_scale();
++        if size_changed {
++            self.damage_tracker = Some(OutputDamageTracker::from_output(&output));
++            self.buffer_last_rendered_frame = [u64::MAX; ffi::MAX_BUFS];
++            layer_map_for_output(&output).arrange();
++        }
++        let _ = common;
++        self.dirty = true;
++        true
++    }
++
++    fn dispatch_scene(&mut self, common: &mut Common) -> bool {
++        let mut layout_changed = false;
++        let events = match self.client.events() {
++            Ok(events) => events,
++            Err(err) => {
++                warn!("anland: scene events: {err}");
++                return false;
++            }
++        };
++        for event in events {
++            let e = event.data;
++            match e.type_ {
++                client::PRESENTED => {
++                    if self.frame_state.presented(e.commit_id)
++                        == frame_state::FrameAction::Complete(e.commit_id)
++                        && let Some(output) = self.output.as_ref()
++                    {
++                        common.send_frames(output, None);
++                    }
++                }
++                client::COMMIT_DROPPED => {
++                    if self.frame_state.dropped(e.commit_id)
++                        == frame_state::FrameAction::Cancel(e.commit_id)
++                        && let Some(output) = self.output.as_ref()
++                    {
++                        common.send_frames(output, None);
++                    }
++                }
++                client::RENDER_TARGET_READY => {
++                    if self.session_generation == Some(e.generation)
++                        && self
++                            .frame_state
++                            .target_ready(e.generation, e.index, e.count)
++                            == frame_state::FrameAction::QueueRedraw
++                    {
++                        // Render when dirty or on first frame after target becomes available.
++                        if self.frame_seq == 0 {
++                            self.dirty = true;
++                        }
++                    }
++                }
++                client::OUTPUT_CHANGED if self.session_generation.is_some() => {
++                    let refresh = if self.direct {
++                        self.screen_refresh
++                    } else {
++                        e.refresh_mhz
++                    };
++                    if self.update_output_mode(common, e.width as i32, e.height as i32, refresh) {
++                        layout_changed = true;
++                    }
++                }
++                client::BUFFER_RELEASED => {}
++                _ => {}
++            }
++        }
++        layout_changed
++    }
++
++    fn try_render(&mut self, renderer: &mut GlowRenderer, common: &mut Common) {
++        if !self.dirty {
++            return;
++        }
++        let Some((generation, index)) = self.frame_state.target() else {
++            return;
++        };
++        let Some(output) = self.output.clone() else {
++            return;
++        };
++        let target = match self.client.target() {
++            Ok(target)
++                if target.generation == generation
++                    && target.index == index
++                    && target.index < target.count
++                    && (target.index as usize) < ffi::MAX_BUFS =>
++            {
++                target
++            }
++            _ => return,
++        };
++        let idx = target.index as usize;
++        let Some(format) = protocol_format_to_fourcc(target.format) else {
++            error!(
++                format = target.format,
++                "anland: unsupported consumer pixel format"
++            );
++            self.client.drop_session();
++            return;
++        };
++
++        let size = output
++            .current_mode()
++            .map(|m| m.size)
++            .unwrap_or(Size::from((0, 0)));
++        let buffer_size = (target.width as i32, target.height as i32);
++        if (size.w, size.h) == buffer_size {
++            self.pending_size = None;
++        } else {
++            let now_usec = input::monotonic_time().as_micros() as u64;
++            let stable = pending_size_is_stable(
++                &mut self.pending_size,
++                buffer_size,
++                now_usec,
++                SIZE_STABILITY_DURATION,
++            );
++            if stable && now_usec >= self.size_adapt_cooldown_until {
++                self.pending_size = None;
++                self.size_adapt_cooldown_until =
++                    now_usec.saturating_add(duration_to_micros(SIZE_ADAPT_COOLDOWN));
++                self.update_output_mode(common, buffer_size.0, buffer_size.1, self.screen_refresh);
++                common.shell.write().workspaces.recalculate();
++                common.output_configuration_state.update();
++            }
++        }
++
++        let mut dmabuf = match self.consumer_dmabufs[idx].take() {
++            Some(dmabuf) => dmabuf,
++            None => {
++                let dup = match target.fd.try_clone() {
++                    Ok(fd) => fd,
++                    Err(err) => {
++                        warn!("anland: dup dmabuf fd: {err}");
++                        if self.direct {
++                            self.client.drop_session();
++                        }
++                        return;
++                    }
++                };
++                let mut builder = Dmabuf::builder(
++                    (target.width as i32, target.height as i32),
++                    format,
++                    Modifier::from(target.modifier),
++                    DmabufFlags::empty(),
++                );
++                builder.add_plane(dup, 0, target.offset, target.stride);
++                match builder.build() {
++                    Some(dmabuf) => dmabuf,
++                    None => {
++                        error!("anland: failed to build dmabuf");
++                        if self.direct {
++                            self.client.drop_session();
++                        }
++                        return;
++                    }
++                }
++            }
++        };
++
++        let frame = self.frame_seq;
++        let age = if self.buffer_last_rendered_frame[idx] == u64::MAX {
++            0
++        } else {
++            frame.wrapping_sub(self.buffer_last_rendered_frame[idx]) as usize
++        };
++
++        let damage_tracker = self.damage_tracker.as_mut().unwrap();
++        let mut fb = match renderer.bind(&mut dmabuf) {
++            Ok(fb) => fb,
++            Err(err) => {
++                warn!("anland: error binding dmabuf: {err}");
++                if self.direct {
++                    self.client.drop_session();
++                }
++                return;
++            }
++        };
++        let res = match render::render_output(
++            None,
++            renderer,
++            &mut fb,
++            damage_tracker,
++            age,
++            &common.shell,
++            common.clock.now(),
++            &output,
++            render::CursorMode::All,
++            &mut self.screen_filter_state,
++            &common.event_loop_handle,
++        ) {
++            Ok(res) => res,
++            Err(err) => {
++                warn!("anland: error rendering to dmabuf: {err}");
++                self.buffer_last_rendered_frame[idx] = u64::MAX;
++                drop(fb);
++                self.consumer_dmabufs[idx] = Some(dmabuf);
++                if self.direct {
++                    self.client.drop_session();
++                }
++                return;
++            }
++        };
++        let RenderOutputResult {
++            sync,
++            damage,
++            states,
++            ..
++        } = res;
++        drop(fb);
++
++        common.update_primary_output(&output, &states);
++        common.send_dmabuf_feedback(&output, &states, |_| None);
++
++        let fence = if sync.is_exportable() {
++            sync.export()
++        } else {
++            None
++        };
++        if fence.is_none()
++            && let Err(err) = sync.wait()
++        {
++            warn!("anland: render fence wait failed: {err}");
++            self.buffer_last_rendered_frame[idx] = u64::MAX;
++            self.consumer_dmabufs[idx] = Some(dmabuf);
++            if self.direct {
++                self.client.drop_session();
++            }
++            return;
++        }
++
++        let commit_id = match self.client.submit(generation, index, fence.as_ref()) {
++            Ok(id) => id,
++            Err(err) => {
++                warn!("anland: frame submit: {err}");
++                self.consumer_dmabufs[idx] = Some(dmabuf);
++                self.client.drop_session();
++                return;
++            }
++        };
++        if !self.frame_state.submitted(generation, index, commit_id) {
++            self.consumer_dmabufs[idx] = Some(dmabuf);
++            self.client.drop_session();
++            return;
++        }
++
++        if damage.is_some() {
++            let mut feedback = common
++                .shell
++                .read()
++                .take_presentation_feedback(&output, &states);
++            feedback.presented(
++                common.clock.now(),
++                output
++                    .current_mode()
++                    .map(|mode| {
++                        Refresh::Fixed(Duration::from_secs_f64(1_000.0 / mode.refresh as f64))
++                    })
++                    .unwrap_or(Refresh::Unknown),
++                0,
++                wp_presentation_feedback::Kind::Vsync,
++            );
++        }
++
++        self.dirty = false;
++        self.frame_seq = self.frame_seq.wrapping_add(1);
++        self.buffer_last_rendered_frame[idx] = frame;
++        self.consumer_dmabufs[idx] = Some(dmabuf);
++    }
++}
++
++fn init_egl_client_side(
++    dh: &DisplayHandle,
++    state: &mut State,
++    renderer: &GlowRenderer,
++) -> Option<DrmNode> {
++    let render_node = EGLDevice::device_for_display(renderer.egl_context().display())
++        .and_then(|device| device.try_get_render_node());
++    let dmabuf_formats = renderer.dmabuf_formats();
++
++    match render_node {
++        Ok(Some(node)) => {
++            let feedback = DmabufFeedbackBuilder::new(node.dev_id(), dmabuf_formats.clone())
++                .build()
++                .unwrap();
++            let dmabuf_global = state
++                .common
++                .dmabuf_state
++                .create_global_with_default_feedback::<State>(dh, &feedback);
++            if let Some(path) = node
++                .dev_path_with_type(NodeType::Render)
++                .or_else(|| node.dev_path())
++            {
++                state.common.wl_drm_state = Some(WlDrmState::new::<State>(
++                    dh,
++                    path,
++                    dmabuf_formats,
++                    &dmabuf_global,
++                ));
++            }
++            info!("anland: EGL hardware-acceleration enabled on {node}");
++            Some(node)
++        }
++        Ok(None) => {
++            warn!("anland: EGL device has no render node; falling back to v3 dmabuf global");
++            state
++                .common
++                .dmabuf_state
++                .create_global::<State>(dh, dmabuf_formats);
++            None
++        }
++        Err(err) => {
++            warn!("anland: EGLDevice lookup failed ({err:?}); falling back to v3 dmabuf global");
++            state
++                .common
++                .dmabuf_state
++                .create_global::<State>(dh, dmabuf_formats);
++            None
++        }
++    }
++}
++
++pub fn init_backend(
++    dh: &DisplayHandle,
++    event_loop: &mut EventLoop<'static, State>,
++    state: &mut State,
++) -> Result<()> {
++    let socket_path =
++        std::env::var("ANLAND_SOCKET").unwrap_or_else(|_| "/run/display.sock".to_string());
++    let mut client =
++        client::Client::open(&socket_path).context("error opening common anland producer device")?;
++    let initial = client
++        .output()
++        .context("no output description from anland daemon")?;
++    let (width, height, refresh) = (
++        initial.width.max(1),
++        initial.height.max(1),
++        initial.refresh_mhz.max(1),
++    );
++    info!("anland: common device output {width}x{height} {refresh} mHz");
++
++    let egl = create_egl_display()?;
++    let context = EGLContext::new(&egl).context("error creating EGL context")?;
++    let mut renderer =
++        unsafe { GlowRenderer::new(context) }.context("error creating GlowRenderer")?;
++    init_shaders(renderer.borrow_mut()).context("Failed to initialize cosmic shaders")?;
++    let render_node = init_egl_client_side(dh, state, &renderer);
++
++    let (selection_tx, selection_rx) = std::sync::mpsc::sync_channel(1);
++    let (clipboard_tx, clipboard_rx) = std::sync::mpsc::sync_channel(1);
++
++    let mut primary = AnlandOutput::new(client, width, height, refresh, false);
++    let output = primary.create_output("ANLAND-0", "0".to_owned());
++    primary.input_backend.queue_consumer_device_added();
++
++    #[cfg(have_anland_audio)]
++    {
++        if unsafe { ffi::anland_audio_start() } != 0 {
++            warn!("anland: failed to start audio engine");
++        }
++        if unsafe { ffi::anland_camera_start() } != 0 {
++            warn!("anland: failed to start camera engine");
++        }
++    }
++
++    state.backend = BackendData::Anland(AnlandState {
++        primary,
++        external_displays: BTreeMap::new(),
++        retiring: Vec::new(),
++        display_serial: 0,
++        display_response: None,
++        seat_input: input::SeatInput::default(),
++        socket_path,
++        sent_scheduling_pid: None,
++        sent_capture_mouse: None,
++        pending_text: None,
++        text_keyboard: None,
++        compositor_ime_enabled: false,
++        _egl: egl,
++        renderer,
++        render_node,
++        selection_tx,
++        selection_rx,
++        clipboard_tx,
++        clipboard_rx,
++        selection_epoch: Arc::new(AtomicU64::new(1)),
++        clipboard_worker_running: false,
++        clipboard_read_pending: false,
++        disposed: false,
++    });
++
++    state
++        .common
++        .output_configuration_state
++        .add_heads(std::iter::once(&output));
++    {
++        state.common.add_output(&output);
++        if let Err(err) = state.common.config.read_outputs(
++            &mut state.common.output_configuration_state,
++            &mut state.backend,
++            &state.common.shell,
++            &state.common.event_loop_handle,
++            &mut state.common.workspace_state.update(),
++            &state.common.xdg_activation_state,
++            state.common.startup_done.clone(),
++            &state.common.clock,
++        ) {
++            error!("Unrecoverable output configuration error: {}", err);
++        }
++        state.common.refresh();
++    }
++
++    if state.common.with_xwayland {
++        state.launch_xwayland(render_node);
++    } else {
++        state.notify_ready();
++    }
++
++    let mut interval = POLL_INTERVAL;
++    let timer = Timer::from_duration(interval);
++    event_loop
++        .handle()
++        .insert_source(timer, move |_, _, state| {
++            let mut input_drained = false;
++            let (mut layout_changed, new_outputs) = match &mut state.backend {
++                BackendData::Anland(anland) => anland.poll(&mut state.common),
++                _ => return TimeoutAction::Drop,
++            };
++            if layout_changed {
++                AnlandState::on_output_layout_changed(state);
++                layout_changed = false;
++            }
++            for new_output in new_outputs {
++                state
++                    .common
++                    .output_configuration_state
++                    .add_heads(std::iter::once(&new_output));
++                state.common.add_output(&new_output);
++                if let Err(err) = state.common.config.read_outputs(
++                    &mut state.common.output_configuration_state,
++                    &mut state.backend,
++                    &state.common.shell,
++                    &state.common.event_loop_handle,
++                    &mut state.common.workspace_state.update(),
++                    &state.common.xdg_activation_state,
++                    state.common.startup_done.clone(),
++                    &state.common.clock,
++                ) {
++                    warn!("anland: external output config error: {err}");
++                }
++                state.common.refresh();
++            }
++            AnlandState::finish_removed_outputs(state);
++
++            if !AnlandState::advance_text_keyboard(state) {
++                let mut events = Vec::new();
++                if let BackendData::Anland(anland) = &mut state.backend {
++                    let common = &mut state.common;
++                    for _ in 0..INPUT_BATCH {
++                        let Some(event) = anland.poll_input(common, &mut layout_changed) else {
++                            input_drained = true;
++                            break;
++                        };
++                        events.push(event);
++                    }
++                }
++                if layout_changed {
++                    AnlandState::on_output_layout_changed(state);
++                }
++                for event in events {
++                    state.process_input_event(event, InputBackendId::Normal);
++                }
++                AnlandState::finish_removed_outputs(state);
++                AnlandState::start_text_keyboard(state);
++                if state.backend.anland().text_keyboard.is_none() {
++                    AnlandState::dispatch_external_input(state);
++                    AnlandState::finish_removed_outputs(state);
++                }
++            }
++
++            if let BackendData::Anland(anland) = &mut state.backend {
++                anland.render_pending(&mut state.common);
++            }
++
++            let backend = state.backend.anland();
++            let busy = !input_drained
++                || backend.primary.client.connected()
++                || !backend.external_displays.is_empty()
++                || !backend.retiring.is_empty()
++                || !backend.primary.pending_input_releases.is_empty()
++                || backend.text_keyboard.is_some()
++                || backend.pending_text.is_some()
++                || backend.display_response.is_some()
++                || backend.primary.dirty;
++            interval = next_poll_interval(interval, busy);
++            TimeoutAction::ToDuration(interval)
++        })
++        .context("failed to insert anland poll timer")?;
++
++    Ok(())
++}
+diff --git a/src/backend/anland/text_keyboard.rs b/src/backend/anland/text_keyboard.rs
+new file mode 100644
+index 0000000..0acd4c8
+--- /dev/null
++++ b/src/backend/anland/text_keyboard.rs
+@@ -0,0 +1,246 @@
++//! Committed UTF-8 for clients without an active Wayland text-input editor.
++use std::io;
++use std::os::fd::{AsFd, OwnedFd};
++use std::time::{Duration, Instant};
++
++use smithay::input::keyboard::{KeymapFile, SerializedMods, xkb};
++use smithay::reexports::wayland_server::Resource;
++use smithay::reexports::wayland_server::protocol::wl_keyboard::{
++    KeyState, KeymapFormat, WlKeyboard,
++};
++use smithay::utils::SERIAL_COUNTER;
++
++const FIRST_XKB_KEYCODE: u32 = 9;
++const MAX_BATCH: usize = (256 - FIRST_XKB_KEYCODE) as usize;
++const REAL_KEY_HOLD: Duration = Duration::from_millis(30);
++const MAP_SETTLE: Duration = Duration::from_millis(75);
++const KEY_HOLD: Duration = Duration::from_millis(100);
++
++struct PreparedKeymap {
++    fd: OwnedFd,
++    size: u32,
++}
++
++impl PreparedKeymap {
++    fn new(file: &KeymapFile) -> io::Result<Self> {
++        let mut prepared = Err(io::Error::other("missing keymap file descriptor"));
++        file.with_fd(false, |fd, size| {
++            prepared = fd.try_clone_to_owned().map(|fd| Self {
++                fd,
++                size: size as u32,
++            });
++        })?;
++        prepared
++    }
++
++    fn send(&self, keyboard: &WlKeyboard) {
++        keyboard.keymap(KeymapFormat::XkbV1, self.fd.as_fd(), self.size);
++    }
++}
++
++enum MapPhase {
++    Pending,
++    Settling,
++    Holding,
++    Restoring,
++}
++
++pub(crate) struct TextKeyboard {
++    keyboards: Vec<WlKeyboard>,
++    original: PreparedKeymap,
++    original_mods: SerializedMods,
++    batches: Vec<(PreparedKeymap, usize)>,
++    batch: usize,
++    deadline: Instant,
++    phase: MapPhase,
++}
++
++impl TextKeyboard {
++    pub(crate) fn start(
++        keyboards: Vec<WlKeyboard>,
++        original: &xkb::Keymap,
++        mods: SerializedMods,
++        text: &str,
++        time_ms: u32,
++    ) -> io::Result<Option<Self>> {
++        let symbols = text
++            .chars()
++            .map(|ch| {
++                let symbol = match ch {
++                    '\n' | '\r' => xkb::keysyms::KEY_Return.into(),
++                    '\t' => xkb::keysyms::KEY_Tab.into(),
++                    '\u{8}' => xkb::keysyms::KEY_BackSpace.into(),
++                    ch if !ch.is_control() => xkb::utf32_to_keysym(u32::from(ch)),
++                    _ => xkb::keysyms::KEY_NoSymbol.into(),
++                };
++                if symbol.raw() == xkb::keysyms::KEY_NoSymbol {
++                    Err(io::Error::new(
++                        io::ErrorKind::InvalidData,
++                        "unsupported text character",
++                    ))
++                } else {
++                    Ok(symbol)
++                }
++            })
++            .collect::<io::Result<Vec<_>>>()?;
++        if keyboards.is_empty() || symbols.is_empty() {
++            return Err(io::Error::new(
++                io::ErrorKind::InvalidInput,
++                "no target or text",
++            ));
++        }
++        if mods.depressed == 0 && mods.latched == 0 && mods.locked == 0 {
++            let min = original.min_keycode().raw().max(8);
++            let max = original.max_keycode().raw().min(255);
++            let codes = symbols
++                .iter()
++                .map(|symbol| {
++                    (min..=max)
++                        .find(|code| {
++                            original.key_get_syms_by_level(
++                                xkb::Keycode::new(*code),
++                                mods.layout_effective,
++                                0,
++                            ) == [*symbol]
++                        })
++                        .map(|code| code - 8)
++                })
++                .collect::<Option<Vec<_>>>();
++            if let Some(codes) = codes {
++                send_keys(&keyboards, time_ms, codes);
++                return Ok(None);
++            }
++        }
++        let original = PreparedKeymap::new(&KeymapFile::new(original))?;
++        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
++        let mut batches = Vec::new();
++        for chunk in symbols.chunks(MAX_BATCH) {
++            let source = keymap_source(chunk);
++            let map = xkb::Keymap::new_from_string(
++                &context,
++                source,
++                xkb::KEYMAP_FORMAT_TEXT_V1,
++                xkb::KEYMAP_COMPILE_NO_FLAGS,
++            )
++            .ok_or_else(|| io::Error::other("cannot compile Unicode keymap"))?;
++            batches.push((PreparedKeymap::new(&KeymapFile::new(&map))?, chunk.len()));
++        }
++        Ok(Some(Self {
++            keyboards,
++            original,
++            original_mods: mods,
++            batches,
++            batch: 0,
++            deadline: Instant::now() + REAL_KEY_HOLD,
++            phase: MapPhase::Pending,
++        }))
++    }
++
++    pub(crate) fn deadline(&self) -> Instant {
++        self.deadline
++    }
++
++    fn install(&self) {
++        let serial = SERIAL_COUNTER.next_serial().into();
++        for keyboard in self.keyboards.iter().filter(|keyboard| keyboard.is_alive()) {
++            self.batches[self.batch].0.send(keyboard);
++            keyboard.modifiers(serial, 0, 0, 0, 0);
++        }
++    }
++
++    pub(crate) fn advance(&mut self, now: Instant, time_ms: u32) -> bool {
++        if now < self.deadline {
++            return true;
++        }
++        if matches!(self.phase, MapPhase::Restoring) {
++            return false;
++        }
++        if matches!(self.phase, MapPhase::Pending) {
++            self.install();
++            self.phase = MapPhase::Settling;
++            self.deadline = now + MAP_SETTLE;
++            return true;
++        }
++        if matches!(self.phase, MapPhase::Settling) {
++            let count = self.batches[self.batch].1;
++            let first = FIRST_XKB_KEYCODE - 8;
++            send_keys(&self.keyboards, time_ms, first..first + count as u32);
++            self.phase = MapPhase::Holding;
++            self.deadline = now + KEY_HOLD;
++            return true;
++        }
++        if self.batch + 1 == self.batches.len() {
++            return self.cancel(now);
++        }
++        self.batch += 1;
++        self.install();
++        self.phase = MapPhase::Settling;
++        self.deadline = now + MAP_SETTLE;
++        true
++    }
++
++    pub(crate) fn cancel(&mut self, now: Instant) -> bool {
++        match self.phase {
++            MapPhase::Pending => false,
++            MapPhase::Restoring => now < self.deadline,
++            MapPhase::Settling | MapPhase::Holding => {
++                self.restore();
++                self.phase = MapPhase::Restoring;
++                self.deadline = now + MAP_SETTLE;
++                true
++            }
++        }
++    }
++
++    fn restore(&self) {
++        let serial = SERIAL_COUNTER.next_serial().into();
++        let mods = self.original_mods;
++        for keyboard in self.keyboards.iter().filter(|keyboard| keyboard.is_alive()) {
++            self.original.send(keyboard);
++            keyboard.modifiers(
++                serial,
++                mods.depressed,
++                mods.latched,
++                mods.locked,
++                mods.layout_effective,
++            );
++        }
++    }
++}
++
++fn send_keys(keyboards: &[WlKeyboard], time_ms: u32, codes: impl IntoIterator<Item = u32>) {
++    for key in codes {
++        let press = SERIAL_COUNTER.next_serial().into();
++        let release = SERIAL_COUNTER.next_serial().into();
++        for keyboard in keyboards.iter().filter(|keyboard| keyboard.is_alive()) {
++            keyboard.key(press, time_ms, key, KeyState::Pressed);
++            keyboard.key(release, time_ms, key, KeyState::Released);
++        }
++    }
++}
++
++impl Drop for TextKeyboard {
++    fn drop(&mut self) {
++        if matches!(self.phase, MapPhase::Settling | MapPhase::Holding) {
++            self.restore();
++        }
++    }
++}
++
++fn keymap_source(symbols: &[xkb::Keysym]) -> String {
++    use std::fmt::Write as _;
++    let mut map = String::from("xkb_keymap { xkb_keycodes { minimum = 8; maximum = 255; ");
++    for index in 0..symbols.len() {
++        let _ = write!(
++            map,
++            "<K{index:03}> = {}; ",
++            index as u32 + FIRST_XKB_KEYCODE
++        );
++    }
++    map.push_str("}; xkb_types { include \"complete\" }; xkb_compatibility { include \"complete\" interpret Any+AnyOfOrNone(all) { action= NoAction(); }; }; xkb_symbols { ");
++    for (index, symbol) in symbols.iter().enumerate() {
++        let _ = write!(map, "key <K{index:03}> {{ [ 0x{:x} ] }}; ", symbol.raw());
++    }
++    map.push_str("}; };");
++    map
++}
+diff --git a/src/backend/mod.rs b/src/backend/mod.rs
+index b9586b5..47f1d42 100644
+--- a/src/backend/mod.rs
++++ b/src/backend/mod.rs
+@@ -11,6 +11,7 @@ use tracing::{info, warn};
+ 
+ pub mod render;
+ 
++pub mod anland;
+ pub mod kms;
+ pub mod winit;
+ pub mod x11;
+@@ -23,12 +24,15 @@ pub fn init_backend_auto(
+     state: &mut State,
+ ) -> Result<()> {
+     let res = match std::env::var("COSMIC_BACKEND") {
++        Ok(x) if x == "anland" => anland::init_backend(dh, event_loop, state),
+         Ok(x) if x == "x11" => x11::init_backend(dh, event_loop, state),
+         Ok(x) if x == "winit" => winit::init_backend(dh, event_loop, state),
+         Ok(x) if x == "kms" => kms::init_backend(dh, event_loop, state),
+         Ok(_) => unimplemented!("There is no backend with this identifier"),
+         Err(_) => {
+-            if std::env::var_os("DISPLAY").is_some()
++            if std::env::var_os("ANLAND").is_some() {
++                anland::init_backend(dh, event_loop, state)
++            } else if std::env::var_os("DISPLAY").is_some()
+                 || std::env::var_os("WAYLAND_DISPLAY").is_some()
+             {
+                 match x11::init_backend(dh, event_loop, state) {
+diff --git a/src/input/mod.rs b/src/input/mod.rs
+index 496fa07..f332f4a 100644
+--- a/src/input/mod.rs
++++ b/src/input/mod.rs
+@@ -789,7 +789,22 @@ impl State {
+                             .unwrap_or_else(|| seat.active_output());
+                         (output, position)
+                     } else {
+-                        let output = seat.active_output();
++                        let output = <dyn Any>::downcast_ref::<
++                            crate::backend::anland::input::AnlandDevice,
++                        >(&event.device())
++                        .and_then(|d| d.output_id())
++                        .and_then(|id| {
++                            self.common
++                                .shell
++                                .read()
++                                .outputs()
++                                .find(|o| {
++                                    o.user_data().get::<crate::backend::anland::OutputId>()
++                                        == Some(&id)
++                                })
++                                .cloned()
++                        })
++                        .unwrap_or_else(|| seat.active_output());
+                         let output_geometry = output.geometry();
+                         let position = output_geometry.loc.to_f64()
+                             + smithay::backend::input::AbsolutePositionEvent::position_transformed(
+@@ -3247,6 +3262,17 @@ fn mapped_output_for_device<'a, D: Device + 'static>(
+     shell: &'a Shell,
+     device: &D,
+ ) -> Option<&'a Output> {
++    if let Some(id) =
++        <dyn Any>::downcast_ref::<crate::backend::anland::input::AnlandDevice>(device)
++            .and_then(|d| d.output_id())
++    {
++        return shell.outputs().find(|output| {
++            output
++                .user_data()
++                .get::<crate::backend::anland::OutputId>()
++                == Some(&id)
++        });
++    }
+     let map_to_output = if let Some(device) = <dyn Any>::downcast_ref::<InputDevice>(device) {
+         config
+             .map_to_output(device)
+diff --git a/src/state.rs b/src/state.rs
+index e88f00c..dae0212 100644
+--- a/src/state.rs
++++ b/src/state.rs
+@@ -2,6 +2,7 @@
+ 
+ use crate::{
+     backend::{
++        anland::AnlandState,
+         kms::{KmsGuard, KmsState},
+         render::{GlMultiError, RendererRef},
+         winit::WinitState,
+@@ -334,6 +335,7 @@ pub struct Common {
+ #[derive(Debug)]
+ #[allow(clippy::large_enum_variant)]
+ pub enum BackendData {
++    Anland(AnlandState),
+     X11(X11State),
+     Winit(WinitState),
+     Kms(KmsState),
+@@ -343,6 +345,7 @@ pub enum BackendData {
+ }
+ 
+ pub enum LockedBackend<'a> {
++    Anland(&'a mut AnlandState),
+     X11(&'a mut X11State),
+     Winit(&'a mut WinitState),
+     Kms(KmsGuard<'a>),
+@@ -389,8 +392,16 @@ impl BackendData {
+         }
+     }
+ 
++    pub fn anland(&mut self) -> &mut AnlandState {
++        match self {
++            BackendData::Anland(anland_state) => anland_state,
++            _ => unreachable!("Called anland in non anland backend"),
++        }
++    }
++
+     pub fn schedule_render(&mut self, output: &Output) {
+         match self {
++            BackendData::Anland(state) => state.schedule_render(output),
+             BackendData::Winit(_) => {} // We cannot do this on the winit backend.
+             // Winit has a very strict render-loop and skipping frames breaks atleast the wayland winit-backend.
+             // Swapping with damage (which should be empty on these frames) is likely good enough anyway.
+@@ -407,6 +418,9 @@ impl BackendData {
+         dmabuf: Dmabuf,
+     ) -> Result<Option<DrmNode>, anyhow::Error> {
+         match self {
++            BackendData::Anland(state) => {
++                state.renderer.import_dmabuf(&dmabuf, None)?;
++            }
+             BackendData::Kms(state) => {
+                 return state.dmabuf_imported(client, global, dmabuf).map(Some);
+             }
+@@ -447,6 +461,7 @@ impl BackendData {
+                     ))
+                 }
+             }
++            BackendData::Anland(anland) => Ok(RendererRef::Glow(&mut anland.renderer)),
+             BackendData::Winit(winit) => Ok(RendererRef::Glow(winit.backend.renderer())),
+             BackendData::X11(x11) => Ok(RendererRef::Glow(&mut x11.renderer)),
+             _ => unreachable!("No backend set when getting offscreen renderer"),
+@@ -455,6 +470,7 @@ impl BackendData {
+ 
+     pub fn update_screen_filter(&mut self, screen_filter: &ScreenFilter) -> anyhow::Result<()> {
+         match self {
++            BackendData::Anland(state) => state.update_screen_filter(screen_filter),
+             BackendData::Kms(state) => state.update_screen_filter(screen_filter),
+             BackendData::Winit(state) => state.update_screen_filter(screen_filter),
+             BackendData::X11(state) => state.update_screen_filter(screen_filter),
+@@ -464,6 +480,7 @@ impl BackendData {
+ 
+     pub fn lock(&mut self) -> LockedBackend<'_> {
+         match self {
++            BackendData::Anland(state) => LockedBackend::Anland(state),
+             BackendData::Kms(state) => LockedBackend::Kms(state.lock_devices()),
+             BackendData::X11(state) => LockedBackend::X11(state),
+             BackendData::Winit(state) => LockedBackend::Winit(state),
+@@ -475,6 +492,7 @@ impl BackendData {
+ impl LockedBackend<'_> {
+     pub fn all_outputs(&self) -> Vec<Output> {
+         match self {
++            LockedBackend::Anland(state) => state.all_outputs(),
+             LockedBackend::Kms(state) => state.all_outputs(),
+             LockedBackend::X11(state) => state.all_outputs(),
+             LockedBackend::Winit(state) => state.all_outputs(),
+@@ -563,6 +581,7 @@ impl LockedBackend<'_> {
+                 startup_done,
+                 clock,
+             ),
++            LockedBackend::Anland(state) => state.apply_config_for_outputs(test_only),
+             LockedBackend::Winit(state) => state.apply_config_for_outputs(test_only),
+             LockedBackend::X11(state) => state.apply_config_for_outputs(test_only),
+         }?;
+@@ -610,6 +629,7 @@ impl LockedBackend<'_> {
+ 
+         for output in active_outputs {
+             match self {
++                LockedBackend::Anland(state) => state.schedule_render(&output),
+                 LockedBackend::Winit(_) => {} // We cannot do this on the winit backend.
+                 // Winit has a very strict render-loop and skipping frames breaks atleast the wayland winit-backend.
+                 // Swapping with damage (which should be empty on these frames) is likely good enough anyway.
+@@ -862,6 +882,7 @@ impl State {
+             compositor_client_state: CompositorClientState::default(),
+             advertised_drm_node: match &self.backend {
+                 BackendData::Kms(kms_state) => *kms_state.primary_node.read().unwrap(),
++                BackendData::Anland(anland) => anland.render_node,
+                 _ => None,
+             },
+             evlh: self.common.event_loop_handle.clone(),
+diff --git a/src/utils/prelude.rs b/src/utils/prelude.rs
+index fbf5653..faf6aa3 100644
+--- a/src/utils/prelude.rs
++++ b/src/utils/prelude.rs
+@@ -45,7 +45,10 @@ struct Mirroring(Mutex<Option<WeakOutput>>);
+ impl OutputExt for Output {
+     fn is_internal(&self) -> bool {
+         let name = self.name();
+-        name.starts_with("eDP-") || name.starts_with("LVDS-") || name.starts_with("DSI-")
++        name.starts_with("eDP-")
++            || name.starts_with("LVDS-")
++            || name.starts_with("DSI-")
++            || name == "ANLAND-0"
+     }
+ 
+     fn geometry(&self) -> Rectangle<i32, Global> {
+diff --git a/src/wayland/handlers/selection.rs b/src/wayland/handlers/selection.rs
+index 532876a..3d8d73e 100644
+--- a/src/wayland/handlers/selection.rs
++++ b/src/wayland/handlers/selection.rs
+@@ -1,16 +1,22 @@
+ // SPDX-License-Identifier: GPL-3.0-only
+ 
+-use crate::state::State;
++use crate::state::{BackendData, State};
+ use smithay::{
+     input::Seat,
+     wayland::selection::{SelectionHandler, SelectionSource, SelectionTarget},
+     xwayland::xwm::XwmId,
+ };
+-use std::os::unix::io::OwnedFd;
++use std::{io::Write, os::unix::io::OwnedFd, sync::Arc};
+ use tracing::warn;
+ 
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub enum CompSelectionUserData {
++    Xwm(XwmId),
++    Anland(Arc<[u8]>),
++}
++
+ impl SelectionHandler for State {
+-    type SelectionUserData = XwmId;
++    type SelectionUserData = CompSelectionUserData;
+ 
+     fn new_selection(
+         &mut self,
+@@ -18,6 +24,12 @@ impl SelectionHandler for State {
+         source: Option<SelectionSource>,
+         _seat: Seat<State>,
+     ) {
++        if target == SelectionTarget::Clipboard
++            && let BackendData::Anland(anland) = &self.backend
++        {
++            anland.clipboard_selection_changed();
++        }
++
+         let Some(xwm_id) = self
+             .common
+             .xwayland_state
+@@ -63,16 +75,26 @@ impl SelectionHandler for State {
+         mime_type: String,
+         fd: OwnedFd,
+         _seat: Seat<State>,
+-        _user_data: &Self::SelectionUserData,
++        user_data: &Self::SelectionUserData,
+     ) {
+-        if let Some(xwm) = self
+-            .common
+-            .xwayland_state
+-            .as_mut()
+-            .and_then(|xstate| xstate.xwm.as_mut())
+-            && let Err(err) = xwm.send_selection(target, mime_type, fd)
+-        {
+-            warn!(?err, "Failed to send selection (X11 -> Wayland).");
++        match user_data {
++            CompSelectionUserData::Anland(bytes) => {
++                if mime_type == "text/plain" || mime_type == "text/plain;charset=utf-8" {
++                    let mut file = std::fs::File::from(fd);
++                    let _ = file.write_all(bytes);
++                }
++            }
++            CompSelectionUserData::Xwm(_) => {
++                if let Some(xwm) = self
++                    .common
++                    .xwayland_state
++                    .as_mut()
++                    .and_then(|xstate| xstate.xwm.as_mut())
++                    && let Err(err) = xwm.send_selection(target, mime_type, fd)
++                {
++                    warn!(?err, "Failed to send selection (X11 -> Wayland).");
++                }
++            }
+         }
+     }
+ }
+diff --git a/src/xwayland.rs b/src/xwayland.rs
+index b977d99..ad18215 100644
+--- a/src/xwayland.rs
++++ b/src/xwayland.rs
+@@ -15,7 +15,7 @@ use crate::{
+     },
+     state::State,
+     utils::prelude::*,
+-    wayland::handlers::xdg_activation::ActivationContext,
++    wayland::handlers::{selection::CompSelectionUserData, xdg_activation::ActivationContext},
+ };
+ use cosmic_comp_config::{EavesdroppingKeyboardMode, XwaylandDescaling};
+ use smithay::{
+@@ -1311,27 +1311,29 @@ impl XwmHandler for State {
+         trace!(?selection, ?mime_types, "Got Selection from Xwayland",);
+ 
+         let seat = self.common.shell.read().seats.last_active().clone();
++        let data = CompSelectionUserData::Xwm(xwm);
+         match selection {
+             SelectionTarget::Clipboard => {
+-                set_data_device_selection(&self.common.display_handle, &seat, mime_types, xwm)
++                set_data_device_selection(&self.common.display_handle, &seat, mime_types, data)
+             }
+             SelectionTarget::Primary => {
+-                set_primary_selection(&self.common.display_handle, &seat, mime_types, xwm)
++                set_primary_selection(&self.common.display_handle, &seat, mime_types, data)
+             }
+         }
+     }
+ 
+     fn cleared_selection(&mut self, xwm: XwmId, selection: SelectionTarget) {
+         let shell = self.common.shell.read();
++        let data = CompSelectionUserData::Xwm(xwm);
+         for seat in shell.seats.iter() {
+             match selection {
+                 SelectionTarget::Clipboard => {
+-                    if current_data_device_selection_userdata(seat).as_deref() == Some(&xwm) {
++                    if current_data_device_selection_userdata(seat).as_deref() == Some(&data) {
+                         clear_data_device_selection(&self.common.display_handle, seat)
+                     }
+                 }
+                 SelectionTarget::Primary => {
+-                    if current_primary_selection_userdata(seat).as_deref() == Some(&xwm) {
++                    if current_primary_selection_userdata(seat).as_deref() == Some(&data) {
+                         clear_primary_selection(&self.common.display_handle, seat)
+                     }
+                 }

@@ -1,0 +1,677 @@
+diff --git a/producers/cosmic/Arch_v5/PKGBUILD b/producers/cosmic/Arch_v5/PKGBUILD
+new file mode 100644
+index 0000000..00ee3dc
+--- /dev/null
++++ b/producers/cosmic/Arch_v5/PKGBUILD
+@@ -0,0 +1,118 @@
++# Maintainer: anland-backends-builder contributors
++pkgname=cosmic-comp-anland
++pkgver=1.12.0
++pkgrel=1
++epoch=1
++pkgdesc='COSMIC Wayland compositor with native Anland producer backend'
++arch=('aarch64')
++url='https://github.com/pop-os/cosmic-comp'
++license=('GPL-3.0-only')
++groups=('cosmic')
++provides=("cosmic-comp=${pkgver}")
++conflicts=('cosmic-comp')
++depends=(
++  'fontconfig'
++  'gcc-libs'
++  'glibc'
++  'libdisplay-info'
++  'libinput'
++  'libxcb'
++  'libxkbcommon'
++  'mesa'
++  'pixman'
++  'seatd'
++  'systemd-libs'
++  'wayland'
++)
++makedepends=(
++  'cargo'
++  'clang'
++  'cmake'
++  'git'
++  'just'
++  'lld'
++  'make'
++  'patch'
++  'pkgconf'
++  'rust'
++  'tar'
++)
++source=(
++  "cosmic-comp::git+https://github.com/pop-os/cosmic-comp.git#tag=epoch-${pkgver}"
++  'switch_to_libdisplay-info-rs_0.4.0_fork.patch'
++  'cosmic-comp-anland.patch'
++  'anland-overlay.tar'
++  'startup.sh'
++)
++noextract=('anland-overlay.tar')
++sha256sums=(
++  'SKIP'
++  'SKIP'
++  'SKIP'
++  'SKIP'
++  'SKIP'
++)
++
++require_aarch64() {
++  [[ "$(uname -m)" == aarch64 && "${CARCH:-}" == aarch64 ]] || {
++    error 'this package must be built natively on Arch Linux ARM (aarch64)'
++    return 1
++  }
++}
++
++cargo_environment() {
++  export ANLAND_COSMIC_BRIDGE_BUILD="$srcdir/bridge-build"
++  export CARGO_HOME="${ANLAND_COSMIC_CARGO_HOME:-$srcdir/cargo-home}"
++  export CARGO_TARGET_DIR="${ANLAND_COSMIC_TARGET_DIR:-$srcdir/cargo-target}"
++}
++
++prepare() {
++  require_aarch64 || return 1
++  local tree="$srcdir/cosmic-comp"
++  local overlay="$srcdir/anland-overlay"
++  tar -xf "$srcdir/anland-overlay.tar" -C "$srcdir"
++  [[ -f "$tree/Cargo.lock" && -f "$overlay/producers/cosmic/anland_backend/CMakeLists.txt" ]] || {
++    error 'official cosmic-comp source or Anland bridge overlay missing'
++    return 1
++  }
++  patch --batch --forward -Np1 -d "$tree" -i "$srcdir/switch_to_libdisplay-info-rs_0.4.0_fork.patch"
++  patch --batch --forward -Np1 -d "$tree" -i "$srcdir/cosmic-comp-anland.patch"
++  sed -i 's/lto = "fat"/lto = "thin"/' "$tree/Cargo.toml"
++
++  cargo_environment
++  cd "$tree"
++  if [[ ${ANLAND_OFFLINE:-0} == 1 ]]; then
++    cargo fetch --locked --offline --target aarch64-unknown-linux-gnu
++  else
++    cargo fetch --locked --target aarch64-unknown-linux-gnu
++  fi
++}
++
++build() {
++  local tree="$srcdir/cosmic-comp"
++  local overlay="$srcdir/anland-overlay"
++
++  cmake -S "$overlay/producers/cosmic/anland_backend" -B "$srcdir/bridge-build" \
++    -DCMAKE_BUILD_TYPE=Release
++  cmake --build "$srcdir/bridge-build" --parallel "${JOBS:-$(nproc)}"
++
++  cargo_environment
++  cd "$tree"
++  export RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-fuse-ld=lld"
++  cargo build --release --locked --offline -j "${JOBS:-$(nproc)}"
++  LD_LIBRARY_PATH="$srcdir/bridge-build:$srcdir/bridge-build/common/libdisplay_producer${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
++    "$CARGO_TARGET_DIR/release/cosmic-comp" --version
++}
++
++package() {
++  local tree="$srcdir/cosmic-comp"
++  local target="${ANLAND_COSMIC_TARGET_DIR:-$srcdir/cargo-target}"
++
++  install -Dm755 "$target/release/cosmic-comp" "$pkgdir/usr/bin/cosmic-comp"
++  install -Dm755 "$srcdir/bridge-build/libanland_cosmic_bridge.so" "$pkgdir/usr/lib/libanland_cosmic_bridge.so"
++  install -Dm755 "$srcdir/bridge-build/common/libdisplay_producer/libdisplay_producer.so" "$pkgdir/usr/lib/libdisplay_producer.so"
++  install -Dm755 "$srcdir/startup.sh" "$pkgdir/usr/bin/start-cosmic-anland"
++  install -Dm644 "$tree/data/keybindings.ron" "$pkgdir/usr/share/cosmic/com.system76.CosmicSettings.Shortcuts/v1/defaults"
++  install -Dm644 "$tree/data/tiling-exceptions.ron" "$pkgdir/usr/share/cosmic/com.system76.CosmicSettings.WindowRules/v1/tiling_exception_defaults"
++  install -Dm644 "$tree/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
++}
+diff --git a/producers/cosmic/Arch_v5/build.sh b/producers/cosmic/Arch_v5/build.sh
+new file mode 100755
+index 0000000..6c0e0d6
+--- /dev/null
++++ b/producers/cosmic/Arch_v5/build.sh
+@@ -0,0 +1,75 @@
++#!/usr/bin/env bash
++# Build the Arch Linux ARM cosmic-comp-anland pacman package.
++set -euo pipefail
++
++SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
++log() { printf '\n\033[1;34m==> %s\033[0m\n' "$*"; }
++die() { printf '\033[1;31m[error] %s\033[0m\n' "$*" >&2; exit 1; }
++
++[[ "${JOBS:-$(nproc)}" =~ ^[1-9][0-9]*$ ]] || die 'JOBS must be a positive integer'
++[[ "$(id -u)" -ne 0 ]] || die 'makepkg must run as an unprivileged user'
++command -v makepkg >/dev/null 2>&1 || die 'makepkg is required (install base-devel)'
++[[ "$(uname -m)" == 'aarch64' ]] || die 'this package must be built natively on Arch Linux ARM (aarch64)'
++
++ANLAND_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
++BACKEND_SRC="$ANLAND_ROOT/producers/cosmic/anland_backend"
++PATCH_DIR="${COSMIC_PATCH_DIR:-$SCRIPT_DIR}"
++COSMIC_PATCH="${COSMIC_PATCH:-$PATCH_DIR/cosmic-comp-anland.patch}"
++LIBDISPLAY_PATCH="${LIBDISPLAY_PATCH:-$PATCH_DIR/switch_to_libdisplay-info-rs_0.4.0_fork.patch}"
++STARTUP_SH="$SCRIPT_DIR/startup.sh"
++
++[[ -d "$ANLAND_ROOT/libdisplay_producer" && -f "$ANLAND_ROOT/CMakeLists.txt" ]] || \
++    die "Anland source tree not found at $ANLAND_ROOT"
++[[ -f "$BACKEND_SRC/CMakeLists.txt" ]] || die "Anland cosmic bridge sources not found: $BACKEND_SRC"
++[[ -f "$COSMIC_PATCH" ]] || die "cosmic patch not found: $COSMIC_PATCH"
++[[ -f "$LIBDISPLAY_PATCH" ]] || die "libdisplay-info patch not found: $LIBDISPLAY_PATCH"
++[[ -f "$STARTUP_SH" ]] || die "startup script not found: $STARTUP_SH"
++
++CACHE_ROOT="${XDG_CACHE_HOME:-$HOME/.cache}/anland/cosmic-arch"
++WORKDIR="${WORKDIR:-${ANLAND_COSMIC_CACHE:-$CACHE_ROOT}}"
++STAGE="$WORKDIR/package"
++OVERLAY_ROOT="$WORKDIR/overlay"
++SRCDEST_DIR="$WORKDIR/sources"
++PKGDEST_DIR="$WORKDIR/packages"
++BUILDDIR="$WORKDIR/build"
++
++rm -rf "$STAGE" "$OVERLAY_ROOT"
++mkdir -p "$STAGE" "$OVERLAY_ROOT/anland-overlay/producers/cosmic" "$SRCDEST_DIR" "$PKGDEST_DIR" "$BUILDDIR"
++
++install -m644 "$SCRIPT_DIR/PKGBUILD" "$STAGE/PKGBUILD"
++install -m644 "$COSMIC_PATCH" "$STAGE/cosmic-comp-anland.patch"
++install -m644 "$LIBDISPLAY_PATCH" "$STAGE/switch_to_libdisplay-info-rs_0.4.0_fork.patch"
++install -m755 "$STARTUP_SH" "$STAGE/startup.sh"
++
++cp -aL "$BACKEND_SRC" "$OVERLAY_ROOT/anland-overlay/producers/cosmic/anland_backend"
++cp -aL "$ANLAND_ROOT/CMakeLists.txt" "$ANLAND_ROOT/common" "$ANLAND_ROOT/daemon" \
++    "$ANLAND_ROOT/libdisplay_daemon" "$ANLAND_ROOT/libdisplay_consumer" "$ANLAND_ROOT/libdisplay_producer" \
++    "$OVERLAY_ROOT/anland-overlay/"
++tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
++    --exclude='__pycache__' -chf "$STAGE/anland-overlay.tar" \
++    -C "$OVERLAY_ROOT" anland-overlay
++
++export JOBS="${JOBS:-$(nproc)}"
++export ANLAND_COSMIC_CARGO_HOME="${ANLAND_COSMIC_CARGO_HOME:-$WORKDIR/cargo}"
++export ANLAND_COSMIC_TARGET_DIR="${ANLAND_COSMIC_TARGET_DIR:-$WORKDIR/target}"
++
++MAKEPKG_ARGS=(-f -s --clean --noconfirm)
++[[ ${ANLAND_OFFLINE:-0} != 1 ]] || MAKEPKG_ARGS+=(--holdver)
++
++log "Building cosmic-comp-anland (-j$JOBS)"
++(
++    cd "$STAGE"
++    PKGDEST="$PKGDEST_DIR" SRCDEST="$SRCDEST_DIR" BUILDDIR="$BUILDDIR" \
++        makepkg "${MAKEPKG_ARGS[@]}" "$@"
++)
++
++shopt -s nullglob
++pkgs=("$PKGDEST_DIR"/cosmic-comp-anland-*.pkg.tar.*)
++((${#pkgs[@]} > 0)) || die "no package built in $PKGDEST_DIR"
++log "Built package(s):"
++printf '  %s\n' "${pkgs[@]}"
++
++if [[ "${ANLAND_INSTALL:-0}" == '1' ]]; then
++    log 'Installing cosmic-comp-anland'
++    sudo pacman -U --noconfirm "${pkgs[@]}"
++fi
+diff --git a/producers/cosmic/Arch_v5/startup.sh b/producers/cosmic/Arch_v5/startup.sh
+new file mode 100755
+index 0000000..4a9d937
+--- /dev/null
++++ b/producers/cosmic/Arch_v5/startup.sh
+@@ -0,0 +1,24 @@
++#!/usr/bin/env bash
++set -euo pipefail
++
++SOCK="${ANLAND_SOCKET:-/run/display.sock}"
++[[ -S "$SOCK" ]] || {
++    echo "Missing Anland display socket: $SOCK" >&2
++    exit 1
++}
++
++export COSMIC_BACKEND=anland
++export ANLAND=1
++export ANLAND_PRESENT_BACKEND=legacy
++export ANLAND_SOCKET="$SOCK"
++export ANLAND_DRM_DEVICE="${ANLAND_DRM_DEVICE:-/dev/dri/renderD128}"
++export XWAYLAND_GBM_DEVICE="${XWAYLAND_GBM_DEVICE:-$ANLAND_DRM_DEVICE}"
++export WGPU_BACKEND="${WGPU_BACKEND:-gl}"
++export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
++
++if [[ "${1:-}" == "--comp-only" ]]; then
++    shift
++    exec /usr/bin/cosmic-comp "$@"
++fi
++
++exec /usr/bin/start-cosmic "$@"
+diff --git a/producers/cosmic/anland_backend/CMakeLists.txt b/producers/cosmic/anland_backend/CMakeLists.txt
+new file mode 100644
+index 0000000..4976517
+--- /dev/null
++++ b/producers/cosmic/anland_backend/CMakeLists.txt
+@@ -0,0 +1,10 @@
++cmake_minimum_required(VERSION 3.16)
++project(anland_cosmic_bridge C)
++get_filename_component(ANLAND_ROOT "${CMAKE_CURRENT_LIST_DIR}/../../.." ABSOLUTE)
++add_subdirectory("${ANLAND_ROOT}" "${CMAKE_CURRENT_BINARY_DIR}/common")
++add_library(anland_cosmic_bridge SHARED anland_cosmic_bridge.c)
++target_include_directories(anland_cosmic_bridge PRIVATE "${ANLAND_ROOT}/libdisplay_producer")
++target_link_libraries(anland_cosmic_bridge PRIVATE display_producer)
++set_target_properties(anland_cosmic_bridge PROPERTIES
++    BUILD_WITH_INSTALL_RPATH TRUE
++    INSTALL_RPATH "$ORIGIN")
+diff --git a/producers/cosmic/anland_backend/anland_cosmic_bridge.c b/producers/cosmic/anland_backend/anland_cosmic_bridge.c
+new file mode 100644
+index 0000000..7d39cf6
+--- /dev/null
++++ b/producers/cosmic/anland_backend/anland_cosmic_bridge.c
+@@ -0,0 +1,302 @@
++#ifndef _POSIX_C_SOURCE
++#define _POSIX_C_SOURCE 200809L
++#endif
++#include "anland_cosmic_bridge.h"
++#include "anland_de_backend.h"
++#include "bounded_input_read.h"
++#include <errno.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++
++struct anland_cosmic_bridge {
++    anland_de_backend *backend;
++    uint64_t layer;
++    anland_tablet tablet;
++};
++
++static anland_device *device(anland_cosmic_bridge *b)
++{
++    return b ? anland_de_backend_device(b->backend) : NULL;
++}
++
++static anland_cosmic_bridge *open_backend(anland_de_backend *backend)
++{
++    if (!backend)
++        return NULL;
++    anland_cosmic_bridge *b = calloc(1, sizeof(*b));
++    if (!b) {
++        anland_de_backend_destroy(backend);
++        return NULL;
++    }
++    b->backend = backend;
++    anland_layer_desc_t layer = {
++        .kind = ANLAND_LAYER_NORMAL, .name = "cosmic-comp composite",
++        .opacity = 1.0f, .visible = true
++    };
++    if (anland_de_backend_add_window_desc(b->backend, 1, &layer, &b->layer) != 0) {
++        anland_cosmic_close(b);
++        return NULL;
++    }
++    return b;
++}
++anland_cosmic_bridge *anland_cosmic_open(const char *endpoint)
++{
++    const anland_de_backend_config_t cfg = {
++        .present = { .endpoint = endpoint }, .name = "cosmic-comp"
++    };
++    return open_backend(anland_de_backend_create(&cfg));
++}
++anland_cosmic_bridge *anland_cosmic_open_direct(const int *fds, const anland_cosmic_output *mode,
++                                                const char *name)
++{
++    if (!fds || !mode) {
++        if (fds) {
++            for (size_t i = 0; i < ANLAND_DEVICE_DISPLAY_DIRECT_FDS; ++i) {
++                if (fds[i] >= 0)
++                    close(fds[i]);
++            }
++        }
++        errno = EINVAL;
++        return NULL;
++    }
++    const struct screen_info info = {mode->width, mode->height, mode->format, mode->refresh_mhz};
++    return open_backend(anland_de_backend_create_from_fds(fds, &info, name));
++}
++void anland_cosmic_close(anland_cosmic_bridge *b)
++{
++    if (!b) return;
++    anland_de_backend_destroy(b->backend);
++    free(b);
++}
++int anland_cosmic_pump(anland_cosmic_bridge *b, int timeout_ms)
++{
++    return b ? anland_de_backend_pump(b->backend, timeout_ms) : -1;
++}
++int anland_cosmic_reconnect(anland_cosmic_bridge *b)
++{
++    return b ? anland_de_backend_reconnect(b->backend) : -1;
++}
++int anland_cosmic_reopen(anland_cosmic_bridge *b, const char *endpoint)
++{
++    return b ? anland_de_backend_reopen(b->backend, endpoint) : -1;
++}
++int anland_cosmic_connected(anland_cosmic_bridge *b)
++{
++    return device(b) && anland_device_is_connected(device(b));
++}
++int anland_cosmic_daemon_alive(anland_cosmic_bridge *b)
++{
++    return device(b) && anland_device_is_daemon_alive(device(b));
++}
++int anland_cosmic_data_fd(anland_cosmic_bridge *b)
++{
++    return device(b) ? anland_device_data_fd(device(b)) : -1;
++}
++uint64_t anland_cosmic_generation(anland_cosmic_bridge *b)
++{
++    return b ? anland_scene_generation(anland_de_backend_scene(b->backend)) : 0;
++}
++void anland_cosmic_drop_session(anland_cosmic_bridge *b)
++{
++    if (b) anland_de_backend_drop_session(b->backend);
++}
++void anland_cosmic_reset_input(anland_cosmic_bridge *b)
++{
++    if (b) memset(&b->tablet, 0, sizeof(b->tablet));
++}
++int anland_cosmic_output_info(anland_cosmic_bridge *b, anland_cosmic_output *out)
++{
++    if (!out || !b) return -1;
++    anland_device_output_t raw;
++    if (anland_de_backend_get_output(b->backend, &raw) != 0 &&
++        (!device(b) || anland_device_get_outputs(device(b), &raw, 1) != 1))
++        return -1;
++    *out = (anland_cosmic_output){raw.width, raw.height, raw.refresh_mhz, raw.format};
++    return 0;
++}
++int anland_cosmic_get_target(anland_cosmic_bridge *b, anland_cosmic_target *out)
++{
++    if (!out || !b) return -1;
++    memset(out, 0, sizeof(*out));
++    out->fd = -1;
++    anland_de_target_t target;
++    if (anland_de_backend_get_target(b->backend, &target) != 0) return -1;
++    anland_device_fb_t fb = {.fd = -1};
++    if (!device(b) || anland_device_get_fb(device(b), (int)target.index, &fb) != 0)
++        return -1;
++    out->generation = target.generation;
++    out->index = target.index;
++    out->count = target.count;
++    out->width = fb.width;
++    out->height = fb.height;
++    out->format = fb.format;
++    out->stride = fb.stride;
++    out->offset = fb.offset;
++    out->modifier = fb.modifier;
++    out->fd = fb.fd;
++    return 0;
++}
++int anland_cosmic_submit(anland_cosmic_bridge *b, uint64_t generation,
++                         uint32_t index, int fence, uint64_t *commit_id)
++{
++    if (!b || !b->layer) return -1;
++    anland_de_target_t target;
++    anland_device_output_t output;
++    if (anland_de_backend_get_target(b->backend, &target) != 0 ||
++        anland_de_backend_get_output(b->backend, &output) != 0 ||
++        target.generation != generation || target.index != index ||
++        index >= target.count || !output.width || !output.height)
++        return -1;
++    anland_layer_state_t state = {
++        .layer_id = b->layer, .buffer_id = (uint64_t)index + 1,
++        .destination = {0, 0, output.width, output.height},
++        .opacity = 1.0f, .visible = true, .acquire_fence_fd = fence
++    };
++    if (anland_de_backend_commit(b->backend, &state, 1, commit_id) != 0) return -1;
++    return anland_de_backend_present(b->backend);
++}
++int anland_cosmic_dispatch(anland_cosmic_bridge *b, anland_cosmic_event *out,
++                           size_t capacity, size_t *count)
++{
++    if (!b || !out || !count) return -1;
++    *count = 0;
++    anland_scene_event_t events[ANLAND_SCENE_EVENT_QUEUE];
++    if (capacity > ANLAND_SCENE_EVENT_QUEUE) capacity = ANLAND_SCENE_EVENT_QUEUE;
++    size_t n = 0;
++    if (!capacity || anland_de_backend_dispatch(b->backend, events, capacity, &n) != 0)
++        return -1;
++    for (size_t i = 0; i < n; i++) {
++        anland_cosmic_event *e = &out[i];
++        memset(e, 0, sizeof(*e));
++        e->release_fence_fd = -1;
++        e->type = events[i].type;
++        e->commit_id = events[i].commit_id;
++        switch (events[i].type) {
++        case ANLAND_SCENE_EVENT_RENDER_TARGET_READY:
++            e->generation = events[i].u.target_ready.generation;
++            e->index = events[i].u.target_ready.index;
++            e->count = events[i].u.target_ready.count;
++            break;
++        case ANLAND_SCENE_EVENT_OUTPUT_CHANGED:
++            e->width = events[i].u.output.width;
++            e->height = events[i].u.output.height;
++            e->refresh_mhz = events[i].u.output.refresh_mhz;
++            break;
++        case ANLAND_SCENE_EVENT_PRESENTED:
++            e->presentation_ns = events[i].u.presented.presentation_ns;
++            break;
++        case ANLAND_SCENE_EVENT_BUFFER_RELEASED:
++            e->buffer_id = events[i].u.released.buffer_id;
++            e->release_fence_fd = events[i].u.released.release_fence_fd;
++            break;
++        default: break;
++        }
++    }
++    *count = n;
++    return 0;
++}
++int anland_cosmic_poll_input(anland_cosmic_bridge *b, anland_cosmic_input *out)
++{
++    if (!device(b) || !out) return -1;
++    for (unsigned i = 0; i < 64; ++i) {
++        anland_device_input_t ev;
++        int rc = anland_device_poll_input(device(b), &ev, 0);
++        if (rc != 1) return rc;
++        if (anland_tablet_is_event(ev.type)) {
++            anland_tablet_sample previous, sample;
++            rc = anland_tablet_feed(&b->tablet, &ev, &previous, &sample);
++            if (rc < 0) {
++                anland_cosmic_drop_session(b);
++                anland_cosmic_reset_input(b);
++                return -EPROTO;
++            }
++            if (rc == 0) continue;
++            memset(out, 0, sizeof(*out));
++            out->type = ANLAND_DEVICE_IN_TABLET_FRAME;
++            out->tablet_previous = previous;
++            out->tablet_current = sample;
++            return 1;
++        }
++        memset(out, 0, sizeof(*out));
++        out->type = ev.type;
++        switch (ev.type) {
++        case ANLAND_DEVICE_IN_KEY:
++            out->action = ev.key.action; out->code = ev.key.keycode; break;
++        case ANLAND_DEVICE_IN_TOUCH:
++            out->action = ev.touch.action; out->x = ev.touch.x;
++            out->y = ev.touch.y; out->pointer_id = ev.touch.pointer_id; break;
++        case ANLAND_DEVICE_IN_PTR_MOTION:
++        case ANLAND_DEVICE_IN_POINTER_RELATIVE:
++            out->x = ev.pointer_motion.x; out->y = ev.pointer_motion.y;
++            out->dx = ev.pointer_motion.dx; out->dy = ev.pointer_motion.dy; break;
++        case ANLAND_DEVICE_IN_PTR_BUTTON:
++            out->code = (int32_t)ev.pointer_button.button;
++            out->action = ev.pointer_button.pressed; break;
++        case ANLAND_DEVICE_IN_PTR_AXIS:
++            out->code = (int32_t)ev.pointer_axis.axis;
++            out->value = ev.pointer_axis.value;
++            out->discrete = ev.pointer_axis.discrete; break;
++        case ANLAND_DEVICE_IN_CLIPBOARD: out->payload_size = ev.clipboard.size; break;
++        case ANLAND_DEVICE_IN_DISPLAY_REFRESH: out->refresh_mhz = ev.display.refresh_mhz; break;
++        case ANLAND_DEVICE_IN_TEXT_INPUT: out->payload_size = ev.text_input.size; break;
++        case ANLAND_DEVICE_IN_RESOURCE:
++        case ANLAND_DEVICE_IN_RESOURCE_INVALID:
++            out->resource_type = ev.resource.type;
++            out->fd_count = ev.resource.fdnum;
++            out->resource_id = ev.resource.id;
++            out->resource_serial = ev.resource.serial;
++            break;
++        case ANLAND_DEVICE_IN_DISPLAY_EVENT:
++            out->display = (anland_cosmic_display_event) {
++                .id = ev.display_event.id,
++                .refresh_mhz = ev.display_event.refresh_mhz,
++                .width = ev.display_event.width,
++                .height = ev.display_event.height,
++                .action = ev.display_event.action,
++                .format = ev.display_event.format,
++                .announcement = ev.display_event.announcement
++            };
++            break;
++        default: break;
++        }
++        return rc;
++    }
++    return 0;
++}
++int anland_cosmic_read_payload(anland_cosmic_bridge *b, void *buf, size_t size, int timeout_ms)
++{
++    if (!device(b)) return -1;
++    return anland_cosmic_read_exact(anland_device_data_fd(device(b)), buf, size, timeout_ms);
++}
++int anland_cosmic_read_fds(anland_cosmic_bridge *b, int *fds, int max_fds, int *count, int timeout_ms)
++{
++    if (!device(b) || !fds || !count || max_fds <= 0) return -1;
++    *count = 0;
++    const int rc = anland_device_read_fds(device(b), fds, max_fds, count, timeout_ms);
++    if (rc != 1) {
++        *count = 0;
++        return rc;
++    }
++    return rc;
++}
++int anland_cosmic_send_clipboard(anland_cosmic_bridge *b, const void *buf, size_t size)
++{
++    return device(b) ? anland_device_set_clipboard(device(b), buf, size) : -1;
++}
++int anland_cosmic_request_resources(anland_cosmic_bridge *b, uint32_t service, const uint32_t *args)
++{
++    return device(b) ? anland_device_request_resources(device(b), service, args) : -1;
++}
++int anland_cosmic_set_consumer_var(anland_cosmic_bridge *b, uint32_t var, uint32_t value)
++{
++    return device(b) ? anland_device_set_consumer_var(device(b), var, value) : -1;
++}
++int anland_cosmic_scheduling(anland_cosmic_bridge *b, int32_t pid, uint8_t flags)
++{
++    return device(b) ? anland_device_scheduling(device(b), (pid_t)pid, flags) : -1;
++}
++int anland_cosmic_audio_fd(anland_cosmic_bridge *b)
++{
++    return device(b) ? anland_device_audio_fd(device(b)) : -1;
++}
+diff --git a/producers/cosmic/anland_backend/anland_cosmic_bridge.h b/producers/cosmic/anland_backend/anland_cosmic_bridge.h
+new file mode 100644
+index 0000000..01db319
+--- /dev/null
++++ b/producers/cosmic/anland_backend/anland_cosmic_bridge.h
+@@ -0,0 +1,72 @@
++/* Stable, layout-free C ABI for the cosmic-comp/Smithay Anland adapter. */
++#ifndef ANLAND_COSMIC_BRIDGE_H
++#define ANLAND_COSMIC_BRIDGE_H
++#include <stdint.h>
++#include <stddef.h>
++#include "anland_tablet.h"
++
++typedef struct anland_cosmic_bridge anland_cosmic_bridge;
++typedef struct anland_cosmic_output {
++    uint32_t width, height, refresh_mhz, format;
++} anland_cosmic_output;
++typedef struct anland_cosmic_target {
++    uint64_t generation;
++    uint32_t index, count, width, height, format, stride, offset;
++    uint64_t modifier;
++    int fd; /* dup'ed; caller owns and closes; -1 if not available */
++} anland_cosmic_target;
++typedef struct anland_cosmic_event {
++    uint32_t type; /* ANLAND_SCENE_EVENT_* from anland_scene.h */
++    uint64_t generation, commit_id;
++    uint32_t index, count, width, height, refresh_mhz;
++    uint64_t presentation_ns, buffer_id;
++    int release_fence_fd; /* owned, -1 if none; caller must close */
++} anland_cosmic_event;
++typedef struct anland_cosmic_display_event {
++    uint32_t id, refresh_mhz;
++    uint16_t width, height;
++    uint8_t action, format;
++    uint16_t announcement;
++} anland_cosmic_display_event;
++typedef struct anland_cosmic_input {
++    uint32_t type;
++    int32_t action, code, pointer_id, discrete;
++    float x, y, dx, dy, value;
++    uint32_t payload_size, resource_type, fd_count;
++    uint32_t refresh_mhz;
++    uint32_t resource_id, resource_serial;
++    anland_cosmic_display_event display;
++    anland_tablet_sample tablet_previous, tablet_current;
++} anland_cosmic_input;
++
++anland_cosmic_bridge *anland_cosmic_open(const char *endpoint);
++anland_cosmic_bridge *anland_cosmic_open_direct(const int *fds, const anland_cosmic_output *mode,
++                                                const char *name);
++void anland_cosmic_close(anland_cosmic_bridge *bridge);
++int anland_cosmic_pump(anland_cosmic_bridge *bridge, int timeout_ms);
++int anland_cosmic_reconnect(anland_cosmic_bridge *bridge);
++int anland_cosmic_reopen(anland_cosmic_bridge *bridge, const char *endpoint);
++int anland_cosmic_connected(anland_cosmic_bridge *bridge);
++int anland_cosmic_daemon_alive(anland_cosmic_bridge *bridge);
++int anland_cosmic_data_fd(anland_cosmic_bridge *bridge);
++uint64_t anland_cosmic_generation(anland_cosmic_bridge *bridge);
++void anland_cosmic_drop_session(anland_cosmic_bridge *bridge);
++int anland_cosmic_output_info(anland_cosmic_bridge *bridge, anland_cosmic_output *out);
++int anland_cosmic_get_target(anland_cosmic_bridge *bridge, anland_cosmic_target *out);
++int anland_cosmic_submit(anland_cosmic_bridge *bridge, uint64_t generation,
++                         uint32_t index, int acquire_fence_fd, uint64_t *commit_id);
++int anland_cosmic_dispatch(anland_cosmic_bridge *bridge, anland_cosmic_event *events,
++                           size_t capacity, size_t *count);
++int anland_cosmic_poll_input(anland_cosmic_bridge *bridge, anland_cosmic_input *out);
++void anland_cosmic_reset_input(anland_cosmic_bridge *bridge);
++int anland_cosmic_read_payload(anland_cosmic_bridge *bridge, void *buf, size_t size,
++                               int timeout_ms);
++int anland_cosmic_read_fds(anland_cosmic_bridge *bridge, int *fds, int max_fds,
++                           int *count, int timeout_ms);
++int anland_cosmic_send_clipboard(anland_cosmic_bridge *bridge, const void *buf, size_t size);
++int anland_cosmic_request_resources(anland_cosmic_bridge *bridge, uint32_t service,
++                                    const uint32_t *args);
++int anland_cosmic_set_consumer_var(anland_cosmic_bridge *bridge, uint32_t var, uint32_t value);
++int anland_cosmic_scheduling(anland_cosmic_bridge *bridge, int32_t pid, uint8_t flags);
++int anland_cosmic_audio_fd(anland_cosmic_bridge *bridge);
++#endif
+diff --git a/producers/cosmic/anland_backend/bounded_input_read.h b/producers/cosmic/anland_backend/bounded_input_read.h
+new file mode 100644
+index 0000000..be074b7
+--- /dev/null
++++ b/producers/cosmic/anland_backend/bounded_input_read.h
+@@ -0,0 +1,34 @@
++#ifndef ANLAND_COSMIC_BOUNDED_INPUT_READ_H
++#define ANLAND_COSMIC_BOUNDED_INPUT_READ_H
++#include <errno.h>
++#include <limits.h>
++#include <poll.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <sys/socket.h>
++#include <time.h>
++
++static inline int anland_cosmic_read_exact(int fd, void *buf, size_t size, int timeout_ms)
++{
++    if (fd < 0 || (!buf && size) || timeout_ms < 0) return -1;
++    if (!size) return 1;
++    struct timespec now;
++    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return -1;
++    int64_t deadline = (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000 + timeout_ms;
++    size_t done = 0;
++    while (done < size) {
++        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return -1;
++        int64_t remaining = deadline - ((int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000);
++        if (remaining <= 0) return -1;
++        struct pollfd pfd = { .fd = fd, .events = POLLIN };
++        int rc = poll(&pfd, 1, remaining > INT_MAX ? INT_MAX : (int)remaining);
++        if (rc < 0 && errno == EINTR) continue;
++        if (rc <= 0 || !(pfd.revents & POLLIN)) return -1;
++        ssize_t got = recv(fd, (char *)buf + done, size - done, MSG_DONTWAIT);
++        if (got < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
++        if (got <= 0) return -1;
++        done += (size_t)got;
++    }
++    return 1;
++}
++#endif
