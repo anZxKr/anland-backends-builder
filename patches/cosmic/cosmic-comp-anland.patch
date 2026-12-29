@@ -1803,7 +1803,7 @@ index 0000000..a11431a
 +}
 diff --git a/src/backend/anland/mod.rs b/src/backend/anland/mod.rs
 new file mode 100644
-index 0000000..4d96035
+index 0000000..5cb1ad1
 --- /dev/null
 +++ b/src/backend/anland/mod.rs
 @@ -0,0 +1,1786 @@
@@ -1859,7 +1859,7 @@ index 0000000..4d96035
 +use super::render::{self, ScreenFilterStorage, init_shaders};
 +use crate::config::ScreenFilter;
 +use crate::input::InputBackendId;
-+use crate::shell::seats::SeatExt as _;
++use crate::utils::prelude::SeatExt as _;
 +use crate::state::{BackendData, Common, State};
 +use crate::wayland::handlers::selection::CompSelectionUserData;
 +use crate::wayland::protocols::drm::WlDrmState;
