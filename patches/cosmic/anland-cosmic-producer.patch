@@ -207,10 +207,10 @@ index 0000000..6c0e0d6
 +fi
 diff --git a/producers/cosmic/Arch_v5/startup.sh b/producers/cosmic/Arch_v5/startup.sh
 new file mode 100755
-index 0000000..4a9d937
+index 0000000..6b82387
 --- /dev/null
 +++ b/producers/cosmic/Arch_v5/startup.sh
-@@ -0,0 +1,24 @@
+@@ -0,0 +1,33 @@
 +#!/usr/bin/env bash
 +set -euo pipefail
 +
@@ -219,6 +219,15 @@ index 0000000..4a9d937
 +    echo "Missing Anland display socket: $SOCK" >&2
 +    exit 1
 +}
++
++unset WAYLAND_DISPLAY DISPLAY
++
++if [[ -e /dev/mali0 && -z "${MESA_KBASE_NODE:-}" ]]; then
++    export MESA_KBASE_NODE=/dev/mali0
++fi
++if [[ -f /opt/panvk/panvk_icd.json && -z "${VK_DRIVER_FILES:-}" ]]; then
++    export VK_DRIVER_FILES=/opt/panvk/panvk_icd.json
++fi
 +
 +export COSMIC_BACKEND=anland
 +export ANLAND=1
