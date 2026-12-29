@@ -3,9 +3,6 @@ name: 'Build cosmic-comp-anland - Arch Linux ARM aarch64'
 on:
   workflow_dispatch:
 
-env:
-  ARCH_ROOTFS_URL: 'http://os.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz'
-
 jobs:
   build:
     runs-on: ubuntu-24.04-arm
@@ -41,39 +38,26 @@ jobs:
       - name: Prepare cache directories
         run: mkdir -p .cache/pacman .cache/cosmic-arch
 
-      - name: Install podman
-        run: sudo apt-get update && sudo apt-get install -y podman curl
-
-      - name: Download and import Arch Linux ARM rootfs
-        run: |
-          curl -fsSL "$ARCH_ROOTFS_URL" -o "$RUNNER_TEMP/archarm-rootfs.tar.gz"
-          sudo podman import "$RUNNER_TEMP/archarm-rootfs.tar.gz" archarm-lxc
-
       - name: Build cosmic-comp-anland in Arch Linux ARM container
         run: |
-          sudo podman run --rm --network=host \
-            -v "$PWD/anland":/work/anland:z \
-            -v "$PWD/builder":/work/builder:z \
-            -v "$PWD/.cache/pacman":/var/cache/pacman/pkg:z \
-            -v "$PWD/.cache/cosmic-arch":/home/builder/.cache/anland/cosmic-arch:z \
+          docker run --rm --platform linux/arm64 \
+            -v "$PWD/anland":/work/anland \
+            -v "$PWD/builder":/work/builder \
+            -v "$PWD/.cache/pacman":/var/cache/pacman/pkg \
+            -v "$PWD/.cache/cosmic-arch":/home/builder/.cache/anland/cosmic-arch \
             -w /work \
-            archarm-lxc \
+            ogarcia/archlinux:latest \
             bash -lc '
               set -euo pipefail
-              rm -f /etc/resolv.conf
-              printf "nameserver 1.1.1.1\nnameserver 8.8.8.8\n" > /etc/resolv.conf
-              sed -i "s/^CheckSpace/#CheckSpace/" /etc/pacman.conf
-              grep -q "^DisableSandbox" /etc/pacman.conf || sed -i "/^\[options\]/a DisableSandbox" /etc/pacman.conf
-              pacman-key --init
-              pacman-key --populate archlinuxarm
-              pacman -Syu --noconfirm --needed \
-                base-devel git rust cargo cmake make clang lld pkgconf patch tar unzip just \
-                fontconfig libdisplay-info seatd libinput libxcb libxkbcommon mesa pixman systemd-libs wayland pipewire
+              [[ $(uname -m) == aarch64 ]] || { echo "Native aarch64 container required" >&2; exit 1; }
+              pacman -Syu --noconfirm
+              pacman -S --noconfirm --needed base-devel git ca-certificates sudo python
 
               git config --system --add safe.directory "*"
               id builder >/dev/null 2>&1 || useradd -m -s /bin/bash builder
-              echo "builder ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/builder
-              chmod 440 /etc/sudoers.d/builder
+              printf "builder ALL=(ALL) NOPASSWD: ALL\n" > /etc/sudoers.d/builder
+              chmod 0440 /etc/sudoers.d/builder
+              printf "\nPACMAN_AUTH=(sudo)\n" >> /etc/makepkg.conf
               mkdir -p /home/builder/.cache/anland/cosmic-arch/packages
               chown -R builder:builder /home/builder /work/builder /work/anland
 
