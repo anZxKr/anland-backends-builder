@@ -1,9 +1,9 @@
 diff --git a/producers/cosmic/Arch_v5/PKGBUILD b/producers/cosmic/Arch_v5/PKGBUILD
 new file mode 100644
-index 0000000..00ee3dc
+index 0000000..9e394c4
 --- /dev/null
 +++ b/producers/cosmic/Arch_v5/PKGBUILD
-@@ -0,0 +1,118 @@
+@@ -0,0 +1,120 @@
 +# Maintainer: anland-backends-builder contributors
 +pkgname=cosmic-comp-anland
 +pkgver=1.12.0
@@ -22,6 +22,8 @@ index 0000000..00ee3dc
 +  'glibc'
 +  'libdisplay-info'
 +  'libinput'
++  'libpipewire'
++  'pipewire'
 +  'libxcb'
 +  'libxkbcommon'
 +  'mesa'
