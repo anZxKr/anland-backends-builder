@@ -1,16 +1,18 @@
 diff --git a/build.rs b/build.rs
-index b1cfaa9..c5bbffd 100644
+index b1cfaa9..d623d4b 100644
 --- a/build.rs
 +++ b/build.rs
-@@ -6,4 +6,11 @@ fn main() {
+@@ -6,4 +6,13 @@ fn main() {
          let git_hash = String::from_utf8(output.stdout).unwrap();
          println!("cargo:rustc-env=GIT_HASH={}", git_hash);
      }
++    println!("cargo:rustc-check-cfg=cfg(have_anland_audio)");
 +    if let Ok(lib) = std::env::var("ANLAND_COSMIC_BRIDGE_BUILD") {
 +        println!("cargo:rustc-link-search=native={lib}");
 +        println!("cargo:rustc-link-search=native={lib}/common/libdisplay_producer");
 +        println!("cargo:rustc-link-lib=dylib=anland_cosmic_bridge");
 +        println!("cargo:rustc-link-lib=dylib=display_producer");
++        println!("cargo:rustc-cfg=have_anland_audio");
 +        println!("cargo:rerun-if-env-changed=ANLAND_COSMIC_BRIDGE_BUILD");
 +    }
  }
@@ -313,10 +315,10 @@ index 0000000..212db19
 +}
 diff --git a/src/backend/anland/clipboard.rs b/src/backend/anland/clipboard.rs
 new file mode 100644
-index 0000000..ecee4c3
+index 0000000..17952b5
 --- /dev/null
 +++ b/src/backend/anland/clipboard.rs
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,52 @@
 +//! Bounded client-selection reader. Only complete, current selections are usable.
 +use std::os::fd::{AsRawFd, OwnedFd};
 +use std::sync::atomic::{AtomicU64, Ordering};
@@ -336,55 +338,45 @@ index 0000000..ecee4c3
 +        if epoch.load(Ordering::Acquire) != selection || Instant::now() >= deadline {
 +            return None;
 +        }
-+        let mut pfd = libc::pollfd {
-+            fd: fd.as_raw_fd(),
-+            events: libc::POLLIN,
-+            revents: 0,
-+        };
 +        let timeout = deadline
 +            .saturating_duration_since(Instant::now())
 +            .as_millis()
 +            .min(100) as i32;
-+        let ready = unsafe { libc::poll(&mut pfd, 1, timeout) };
-+        if ready < 0 {
-+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-+                continue;
-+            }
-+            return None;
-+        }
-+        if ready == 0 {
-+            continue;
-+        }
-+        if pfd.revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
-+            return None;
-+        }
 +        let mut chunk = [0u8; 4096];
-+        let count = unsafe { libc::read(fd.as_raw_fd(), chunk.as_mut_ptr().cast(), chunk.len()) };
-+        if count == 0 {
-+            if epoch.load(Ordering::Acquire) != selection || Instant::now() >= deadline {
-+                return None;
++        let mut count = 0usize;
++        let rc = unsafe {
++            super::ffi::anland_cosmic_poll_read_fd(
++                fd.as_raw_fd(),
++                chunk.as_mut_ptr().cast(),
++                chunk.len(),
++                timeout,
++                &mut count,
++            )
++        };
++        match rc {
++            0 => continue,
++            1 => {
++                if count > MAX_BYTES - bytes.len() {
++                    return None;
++                }
++                bytes.extend_from_slice(&chunk[..count]);
 +            }
-+            return String::from_utf8(bytes).ok();
-+        }
-+        if count < 0 {
-+            match std::io::Error::last_os_error().kind() {
-+                std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock => continue,
-+                _ => return None,
++            2 => {
++                if epoch.load(Ordering::Acquire) != selection || Instant::now() >= deadline {
++                    return None;
++                }
++                return String::from_utf8(bytes).ok();
 +            }
++            _ => return None,
 +        }
-+        let count = count as usize;
-+        if count > MAX_BYTES - bytes.len() {
-+            return None;
-+        }
-+        bytes.extend_from_slice(&chunk[..count]);
 +    }
 +}
 diff --git a/src/backend/anland/ffi.rs b/src/backend/anland/ffi.rs
 new file mode 100644
-index 0000000..e6d2fef
+index 0000000..653342c
 --- /dev/null
 +++ b/src/backend/anland/ffi.rs
-@@ -0,0 +1,215 @@
+@@ -0,0 +1,223 @@
 +//! Layout-free Rust declarations for the cosmic-comp Anland C bridge.
 +#![allow(dead_code)]
 +use std::ffi::{c_char, c_int, c_void};
@@ -585,6 +577,14 @@ index 0000000..e6d2fef
 +    pub fn anland_cosmic_set_consumer_var(bridge: *mut Bridge, var: u32, value: u32) -> c_int;
 +    pub fn anland_cosmic_scheduling(bridge: *mut Bridge, pid: i32, flags: u8) -> c_int;
 +    pub fn anland_cosmic_audio_fd(bridge: *mut Bridge) -> c_int;
++    pub fn anland_cosmic_pipe_nonblock(fds: *mut c_int) -> c_int;
++    pub fn anland_cosmic_poll_read_fd(
++        fd: c_int,
++        buf: *mut c_void,
++        size: usize,
++        timeout_ms: c_int,
++        out_len: *mut usize,
++    ) -> c_int;
 +    #[cfg(have_anland_audio)]
 +    pub fn anland_audio_start() -> c_int;
 +    #[cfg(have_anland_audio)]
@@ -684,36 +684,33 @@ index 0000000..de09964
 +}
 diff --git a/src/backend/anland/input.rs b/src/backend/anland/input.rs
 new file mode 100644
-index 0000000..4a17cc3
+index 0000000..a11431a
 --- /dev/null
 +++ b/src/backend/anland/input.rs
-@@ -0,0 +1,1116 @@
+@@ -0,0 +1,1113 @@
 +//! Anland input backend: feeds Smithay input events from the anland consumer.
 +
 +use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque, btree_map::Entry};
 +use std::path::PathBuf;
++use std::sync::OnceLock;
 +use std::sync::atomic::{AtomicU32, Ordering};
-+use std::time::Duration;
++use std::time::{Duration, Instant};
 +
 +use smithay::backend::input::{
 +    AbsolutePositionEvent, Axis, AxisRelativeDirection, AxisSource, ButtonState, Device,
-+    DeviceCapability, Event, InputBackend, KeyState, KeyboardKeyEvent, Keycode, PointerAxisEvent,
-+    PointerButtonEvent, PointerMotionAbsoluteEvent, PointerMotionEvent, ProximityState,
-+    TabletToolAxisEvent, TabletToolButtonEvent, TabletToolCapabilities, TabletToolDescriptor,
-+    TabletToolEvent, TabletToolProximityEvent, TabletToolTipEvent, TabletToolTipState,
-+    TabletToolType, TouchDownEvent, TouchEvent, TouchFrameEvent, TouchMotionEvent, TouchSlot,
-+    TouchUpEvent,
++    DeviceCapability, Event, InputBackend, InputTime, KeyState, KeyboardKeyEvent, Keycode,
++    PointerAxisEvent, PointerButtonEvent, PointerMotionAbsoluteEvent, PointerMotionEvent,
++    ProximityState, TabletToolAxisEvent, TabletToolButtonEvent, TabletToolCapabilities,
++    TabletToolDescriptor, TabletToolEvent, TabletToolProximityEvent, TabletToolTipEvent,
++    TabletToolTipState, TabletToolType, TouchDownEvent, TouchEvent, TouchFrameEvent,
++    TouchMotionEvent, TouchSlot, TouchUpEvent,
 +};
 +
 +use super::{OutputId, ffi};
 +
 +pub(super) fn monotonic_time() -> Duration {
-+    let mut ts = libc::timespec {
-+        tv_sec: 0,
-+        tv_nsec: 0,
-+    };
-+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
-+    Duration::new(ts.tv_sec.max(0) as u64, ts.tv_nsec.max(0) as u32)
++    static START: OnceLock<Instant> = OnceLock::new();
++    START.get_or_init(Instant::now).elapsed()
 +}
 +
 +/// The consumer's general input device or one of its graphics-tablet devices.
@@ -808,8 +805,8 @@ index 0000000..4a17cc3
 +}
 +
 +impl Event<AnlandInputBackend> for AnlandEventBase {
-+    fn time(&self) -> u64 {
-+        self.time_usec
++    fn time(&self) -> InputTime {
++        InputTime::from_micros(self.time_usec)
 +    }
 +
 +    fn device(&self) -> AnlandDevice {
@@ -843,7 +840,7 @@ index 0000000..4a17cc3
 +}
 +
 +impl Event<AnlandInputBackend> for AnlandKeyboardKeyEvent {
-+    fn time(&self) -> u64 {
++    fn time(&self) -> InputTime {
 +        self.base.time()
 +    }
 +
@@ -874,7 +871,7 @@ index 0000000..4a17cc3
 +}
 +
 +impl Event<AnlandInputBackend> for AnlandPointerMotionEvent {
-+    fn time(&self) -> u64 {
++    fn time(&self) -> InputTime {
 +        self.base.time()
 +    }
 +
@@ -905,7 +902,7 @@ index 0000000..4a17cc3
 +pub struct AnlandPointerMotionAbsoluteEvent(pub AnlandEventBase);
 +
 +impl Event<AnlandInputBackend> for AnlandPointerMotionAbsoluteEvent {
-+    fn time(&self) -> u64 {
++    fn time(&self) -> InputTime {
 +        self.0.time()
 +    }
 +
@@ -1004,7 +1001,7 @@ index 0000000..4a17cc3
 +}
 +
 +impl Event<AnlandInputBackend> for AnlandPointerButtonEvent {
-+    fn time(&self) -> u64 {
++    fn time(&self) -> InputTime {
 +        self.base.time()
 +    }
 +
@@ -1032,7 +1029,7 @@ index 0000000..4a17cc3
 +}
 +
 +impl Event<AnlandInputBackend> for AnlandPointerAxisEvent {
-+    fn time(&self) -> u64 {
++    fn time(&self) -> InputTime {
 +        self.base.time()
 +    }
 +
@@ -1072,7 +1069,7 @@ index 0000000..4a17cc3
 +}
 +
 +impl Event<AnlandInputBackend> for AnlandTouchDownEvent {
-+    fn time(&self) -> u64 {
++    fn time(&self) -> InputTime {
 +        self.base.time()
 +    }
 +
@@ -1114,7 +1111,7 @@ index 0000000..4a17cc3
 +}
 +
 +impl Event<AnlandInputBackend> for AnlandTouchMotionEvent {
-+    fn time(&self) -> u64 {
++    fn time(&self) -> InputTime {
 +        self.base.time()
 +    }
 +
@@ -1156,7 +1153,7 @@ index 0000000..4a17cc3
 +}
 +
 +impl Event<AnlandInputBackend> for AnlandTouchUpEvent {
-+    fn time(&self) -> u64 {
++    fn time(&self) -> InputTime {
 +        self.base.time()
 +    }
 +
@@ -1179,7 +1176,7 @@ index 0000000..4a17cc3
 +}
 +
 +impl Event<AnlandInputBackend> for AnlandTouchFrameEvent {
-+    fn time(&self) -> u64 {
++    fn time(&self) -> InputTime {
 +        self.base.time()
 +    }
 +
@@ -1218,8 +1215,8 @@ index 0000000..4a17cc3
 +}
 +
 +impl Event<AnlandInputBackend> for AnlandTabletEvent {
-+    fn time(&self) -> u64 {
-+        u64::from(self.current.time_msec) * 1_000
++    fn time(&self) -> InputTime {
++        InputTime::from_micros(u64::from(self.current.time_msec) * 1_000)
 +    }
 +
 +    fn device(&self) -> AnlandDevice {
@@ -1806,10 +1803,10 @@ index 0000000..4a17cc3
 +}
 diff --git a/src/backend/anland/mod.rs b/src/backend/anland/mod.rs
 new file mode 100644
-index 0000000..1013e3e
+index 0000000..4a5f71b
 --- /dev/null
 +++ b/src/backend/anland/mod.rs
-@@ -0,0 +1,1774 @@
+@@ -0,0 +1,1767 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +//! Anland backend: renders cosmic-comp directly into the Android consumer's dmabufs.
 +
@@ -1824,7 +1821,7 @@ index 0000000..1013e3e
 +use std::cell::RefCell;
 +use std::collections::{BTreeMap, VecDeque};
 +use std::mem;
-+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
++use std::os::fd::{FromRawFd, OwnedFd};
 +use std::sync::Arc;
 +use std::sync::atomic::{AtomicU64, Ordering};
 +use std::time::{Duration, Instant};
@@ -2374,18 +2371,11 @@ index 0000000..1013e3e
 +        let seat = common.shell.read().seats.last_active().clone();
 +        let selection = self.selection_epoch.load(Ordering::Acquire);
 +        let mut fds = [0; 2];
-+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
++        if unsafe { ffi::anland_cosmic_pipe_nonblock(fds.as_mut_ptr()) } != 0 {
 +            return;
 +        }
 +        let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
 +        let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-+        let flags = unsafe { libc::fcntl(read_fd.as_raw_fd(), libc::F_GETFL) };
-+        if flags < 0
-+            || unsafe { libc::fcntl(read_fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) }
-+                < 0
-+        {
-+            return;
-+        }
 +        if request_data_device_client_selection(&seat, "text/plain".to_string(), write_fd).is_err() {
 +            return;
 +        }
@@ -3229,7 +3219,7 @@ index 0000000..1013e3e
 +                    Modifier::from(target.modifier),
 +                    DmabufFlags::empty(),
 +                );
-+                builder.add_plane(dup, 0, target.offset, target.stride);
++                builder.add_plane(dup, target.offset, target.stride);
 +                match builder.build() {
 +                    Some(dmabuf) => dmabuf,
 +                    None => {
@@ -3580,7 +3570,7 @@ index 0000000..1013e3e
 +            interval = next_poll_interval(interval, busy);
 +            TimeoutAction::ToDuration(interval)
 +        })
-+        .context("failed to insert anland poll timer")?;
++        .map_err(|err| anyhow!("failed to insert anland poll timer: {err:?}"))?;
 +
 +    Ok(())
 +}

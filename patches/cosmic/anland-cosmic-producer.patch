@@ -253,10 +253,10 @@ index 0000000..4976517
 +    INSTALL_RPATH "$ORIGIN")
 diff --git a/producers/cosmic/anland_backend/anland_cosmic_bridge.c b/producers/cosmic/anland_backend/anland_cosmic_bridge.c
 new file mode 100644
-index 0000000..7d39cf6
+index 0000000..7d69fdc
 --- /dev/null
 +++ b/producers/cosmic/anland_backend/anland_cosmic_bridge.c
-@@ -0,0 +1,302 @@
+@@ -0,0 +1,345 @@
 +#ifndef _POSIX_C_SOURCE
 +#define _POSIX_C_SOURCE 200809L
 +#endif
@@ -264,6 +264,8 @@ index 0000000..7d39cf6
 +#include "anland_de_backend.h"
 +#include "bounded_input_read.h"
 +#include <errno.h>
++#include <fcntl.h>
++#include <poll.h>
 +#include <stdlib.h>
 +#include <string.h>
 +#include <unistd.h>
@@ -559,12 +561,53 @@ index 0000000..7d39cf6
 +{
 +    return device(b) ? anland_device_audio_fd(device(b)) : -1;
 +}
++static int set_cloexec(int fd)
++{
++    const int flags = fcntl(fd, F_GETFD);
++    return flags >= 0 && fcntl(fd, F_SETFD, flags | FD_CLOEXEC) == 0 ? 0 : -1;
++}
++int anland_cosmic_pipe_nonblock(int fds[2])
++{
++    if (!fds || pipe(fds) != 0)
++        return -1;
++    const int rflags = fcntl(fds[0], F_GETFL);
++    if (set_cloexec(fds[0]) != 0 || set_cloexec(fds[1]) != 0 || rflags < 0 ||
++        fcntl(fds[0], F_SETFL, rflags | O_NONBLOCK) != 0) {
++        close(fds[0]);
++        close(fds[1]);
++        fds[0] = fds[1] = -1;
++        return -1;
++    }
++    return 0;
++}
++int anland_cosmic_poll_read_fd(int fd, void *buf, size_t size, int timeout_ms, size_t *out_len)
++{
++    if (out_len)
++        *out_len = 0;
++    if (fd < 0 || !buf || size == 0 || !out_len)
++        return -1;
++    struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
++    const int ready = poll(&pfd, 1, timeout_ms);
++    if (ready < 0)
++        return errno == EINTR ? 0 : -1;
++    if (ready == 0)
++        return 0;
++    if (pfd.revents & (POLLERR | POLLNVAL))
++        return -1;
++    const ssize_t n = read(fd, buf, size);
++    if (n == 0)
++        return 2;
++    if (n < 0)
++        return (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) ? 0 : -1;
++    *out_len = (size_t)n;
++    return 1;
++}
 diff --git a/producers/cosmic/anland_backend/anland_cosmic_bridge.h b/producers/cosmic/anland_backend/anland_cosmic_bridge.h
 new file mode 100644
-index 0000000..01db319
+index 0000000..e76be86
 --- /dev/null
 +++ b/producers/cosmic/anland_backend/anland_cosmic_bridge.h
-@@ -0,0 +1,72 @@
+@@ -0,0 +1,74 @@
 +/* Stable, layout-free C ABI for the cosmic-comp/Smithay Anland adapter. */
 +#ifndef ANLAND_COSMIC_BRIDGE_H
 +#define ANLAND_COSMIC_BRIDGE_H
@@ -636,6 +679,8 @@ index 0000000..01db319
 +int anland_cosmic_set_consumer_var(anland_cosmic_bridge *bridge, uint32_t var, uint32_t value);
 +int anland_cosmic_scheduling(anland_cosmic_bridge *bridge, int32_t pid, uint8_t flags);
 +int anland_cosmic_audio_fd(anland_cosmic_bridge *bridge);
++int anland_cosmic_pipe_nonblock(int fds[2]);
++int anland_cosmic_poll_read_fd(int fd, void *buf, size_t size, int timeout_ms, size_t *out_len);
 +#endif
 diff --git a/producers/cosmic/anland_backend/bounded_input_read.h b/producers/cosmic/anland_backend/bounded_input_read.h
 new file mode 100644
