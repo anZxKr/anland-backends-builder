@@ -71,19 +71,29 @@ jobs:
               "
             '
 
-      - name: Fix cache ownership
+      - name: Fix workspace and cache ownership
         if: always()
         run: |
           mkdir -p .cache/pacman .cache/cosmic-arch
-          sudo chown -R "$(id -u):$(id -g)" .cache/pacman .cache/cosmic-arch
+          sudo chown -R "$(id -u):$(id -g)" .cache/pacman .cache/cosmic-arch builder anland
           sudo chmod -R u+rwX,go+rX .cache/pacman .cache/cosmic-arch
+
+      - name: Bundle cosmic-comp-anland package and startup script
+        run: |
+          shopt -s nullglob
+          pkgs=(.cache/cosmic-arch/packages/cosmic-comp-anland-*.pkg.tar.*)
+          (( ${#pkgs[@]} > 0 )) || { echo "No cosmic-comp-anland package found" >&2; exit 1; }
+          rm -rf dist
+          mkdir -p dist/bundle
+          cp -a "${pkgs[@]}" anland/producers/cosmic/Arch_v5/startup.sh dist/bundle/
+          chmod +x dist/bundle/startup.sh
+          tar -cf dist/cosmic-comp-anland-arch-aarch64.tar -C dist/bundle .
+          ls -lh dist/cosmic-comp-anland-arch-aarch64.tar
 
       - name: Upload cosmic-comp-anland packages
         uses: actions/upload-artifact@v4
         with:
           name: cosmic-comp-anland-arch-aarch64
-          path: |
-            .cache/cosmic-arch/packages/cosmic-comp-anland-*.pkg.tar.*
-            anland/producers/cosmic/Arch_v5/startup.sh
+          path: dist/cosmic-comp-anland-arch-aarch64.tar
           if-no-files-found: error
           retention-days: 7
