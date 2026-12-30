@@ -207,10 +207,10 @@ index 0000000..6c0e0d6
 +fi
 diff --git a/producers/cosmic/Arch_v5/startup.sh b/producers/cosmic/Arch_v5/startup.sh
 new file mode 100755
-index 0000000..a8f9fe0
+index 0000000..85e889c
 --- /dev/null
 +++ b/producers/cosmic/Arch_v5/startup.sh
-@@ -0,0 +1,41 @@
+@@ -0,0 +1,44 @@
 +#!/usr/bin/env bash
 +set -euo pipefail
 +
@@ -237,6 +237,9 @@ index 0000000..a8f9fe0
 +export XWAYLAND_GBM_DEVICE="${XWAYLAND_GBM_DEVICE:-$ANLAND_DRM_DEVICE}"
 +export WGPU_BACKEND="${WGPU_BACKEND:-gl}"
 +export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
++if [[ -z "${DBUS_SESSION_BUS_ADDRESS:-}" && -S "${XDG_RUNTIME_DIR}/bus" ]]; then
++    export DBUS_SESSION_BUS_ADDRESS="unix:path=${XDG_RUNTIME_DIR}/bus"
++fi
 +
 +if command -v systemctl >/dev/null 2>&1; then
 +    systemctl --user unset-environment WAYLAND_DISPLAY DISPLAY >/dev/null 2>&1 || true
@@ -270,10 +273,10 @@ index 0000000..4976517
 +    INSTALL_RPATH "$ORIGIN")
 diff --git a/producers/cosmic/anland_backend/anland_cosmic_bridge.c b/producers/cosmic/anland_backend/anland_cosmic_bridge.c
 new file mode 100644
-index 0000000..7d69fdc
+index 0000000..2f39c80
 --- /dev/null
 +++ b/producers/cosmic/anland_backend/anland_cosmic_bridge.c
-@@ -0,0 +1,345 @@
+@@ -0,0 +1,349 @@
 +#ifndef _POSIX_C_SOURCE
 +#define _POSIX_C_SOURCE 200809L
 +#endif
@@ -370,6 +373,10 @@ index 0000000..7d69fdc
 +int anland_cosmic_data_fd(anland_cosmic_bridge *b)
 +{
 +    return device(b) ? anland_device_data_fd(device(b)) : -1;
++}
++int anland_cosmic_buffer_ready_fd(anland_cosmic_bridge *b)
++{
++    return device(b) ? anland_device_buffer_ready_fd(device(b)) : -1;
 +}
 +uint64_t anland_cosmic_generation(anland_cosmic_bridge *b)
 +{
@@ -621,10 +628,10 @@ index 0000000..7d69fdc
 +}
 diff --git a/producers/cosmic/anland_backend/anland_cosmic_bridge.h b/producers/cosmic/anland_backend/anland_cosmic_bridge.h
 new file mode 100644
-index 0000000..e76be86
+index 0000000..860d3b0
 --- /dev/null
 +++ b/producers/cosmic/anland_backend/anland_cosmic_bridge.h
-@@ -0,0 +1,74 @@
+@@ -0,0 +1,75 @@
 +/* Stable, layout-free C ABI for the cosmic-comp/Smithay Anland adapter. */
 +#ifndef ANLAND_COSMIC_BRIDGE_H
 +#define ANLAND_COSMIC_BRIDGE_H
@@ -676,6 +683,7 @@ index 0000000..e76be86
 +int anland_cosmic_connected(anland_cosmic_bridge *bridge);
 +int anland_cosmic_daemon_alive(anland_cosmic_bridge *bridge);
 +int anland_cosmic_data_fd(anland_cosmic_bridge *bridge);
++int anland_cosmic_buffer_ready_fd(anland_cosmic_bridge *bridge);
 +uint64_t anland_cosmic_generation(anland_cosmic_bridge *bridge);
 +void anland_cosmic_drop_session(anland_cosmic_bridge *bridge);
 +int anland_cosmic_output_info(anland_cosmic_bridge *bridge, anland_cosmic_output *out);

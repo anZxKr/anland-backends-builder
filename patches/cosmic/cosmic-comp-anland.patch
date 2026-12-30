@@ -18,10 +18,10 @@ index b1cfaa9..d623d4b 100644
  }
 diff --git a/src/backend/anland/client.rs b/src/backend/anland/client.rs
 new file mode 100644
-index 0000000..212db19
+index 0000000..59c6db1
 --- /dev/null
 +++ b/src/backend/anland/client.rs
-@@ -0,0 +1,291 @@
+@@ -0,0 +1,299 @@
 +//! Owning Rust facade for the shared producer device and scene.
 +#[path = "ffi.rs"]
 +pub mod ffi;
@@ -120,6 +120,14 @@ index 0000000..212db19
 +    }
 +    pub fn direct_peer_open(&self) -> bool {
 +        unsafe { ffi::anland_cosmic_data_fd(self.0.as_ptr()) >= 0 }
++    }
++    pub fn data_fd(&self) -> Option<std::os::fd::RawFd> {
++        let fd = unsafe { ffi::anland_cosmic_data_fd(self.0.as_ptr()) };
++        (fd >= 0).then_some(fd)
++    }
++    pub fn buffer_ready_fd(&self) -> Option<std::os::fd::RawFd> {
++        let fd = unsafe { ffi::anland_cosmic_buffer_ready_fd(self.0.as_ptr()) };
++        (fd >= 0).then_some(fd)
 +    }
 +    pub fn generation(&self) -> u64 {
 +        unsafe { ffi::anland_cosmic_generation(self.0.as_ptr()) }
@@ -373,10 +381,10 @@ index 0000000..17952b5
 +}
 diff --git a/src/backend/anland/ffi.rs b/src/backend/anland/ffi.rs
 new file mode 100644
-index 0000000..653342c
+index 0000000..b82f495
 --- /dev/null
 +++ b/src/backend/anland/ffi.rs
-@@ -0,0 +1,223 @@
+@@ -0,0 +1,224 @@
 +//! Layout-free Rust declarations for the cosmic-comp Anland C bridge.
 +#![allow(dead_code)]
 +use std::ffi::{c_char, c_int, c_void};
@@ -532,6 +540,7 @@ index 0000000..653342c
 +    pub fn anland_cosmic_connected(bridge: *mut Bridge) -> c_int;
 +    pub fn anland_cosmic_daemon_alive(bridge: *mut Bridge) -> c_int;
 +    pub fn anland_cosmic_data_fd(bridge: *mut Bridge) -> c_int;
++    pub fn anland_cosmic_buffer_ready_fd(bridge: *mut Bridge) -> c_int;
 +    pub fn anland_cosmic_generation(bridge: *mut Bridge) -> u64;
 +    pub fn anland_cosmic_drop_session(bridge: *mut Bridge);
 +    pub fn anland_cosmic_output_info(bridge: *mut Bridge, out: *mut Output) -> c_int;
@@ -1803,10 +1812,10 @@ index 0000000..a11431a
 +}
 diff --git a/src/backend/anland/mod.rs b/src/backend/anland/mod.rs
 new file mode 100644
-index 0000000..5cb1ad1
+index 0000000..fd88993
 --- /dev/null
 +++ b/src/backend/anland/mod.rs
-@@ -0,0 +1,1786 @@
+@@ -0,0 +1,1883 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +//! Anland backend: renders cosmic-comp directly into the Android consumer's dmabufs.
 +
@@ -1821,7 +1830,7 @@ index 0000000..5cb1ad1
 +use std::cell::RefCell;
 +use std::collections::{BTreeMap, VecDeque};
 +use std::mem;
-+use std::os::fd::{FromRawFd, OwnedFd};
++use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 +use std::sync::Arc;
 +use std::sync::atomic::{AtomicU64, Ordering};
 +use std::time::{Duration, Instant};
@@ -1839,8 +1848,12 @@ index 0000000..5cb1ad1
 +use smithay::backend::renderer::{Bind, ImportDma};
 +use smithay::desktop::layer_map_for_output;
 +use smithay::output::{Mode, Output, PhysicalProperties, Scale, Subpixel};
-+use smithay::reexports::calloop::EventLoop;
++use smithay::reexports::calloop::generic::Generic;
++use smithay::reexports::calloop::ping::{self, Ping};
 +use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
++use smithay::reexports::calloop::{
++    EventLoop, Interest, LoopHandle, Mode as CalloopMode, PostAction, RegistrationToken,
++};
 +use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
 +use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 +use smithay::reexports::wayland_server::{DisplayHandle, Resource};
@@ -1865,6 +1878,8 @@ index 0000000..5cb1ad1
 +use crate::wayland::protocols::drm::WlDrmState;
 +
 +const POLL_INTERVAL: Duration = Duration::from_millis(1);
++const ACTIVE_AUX_INTERVAL: Duration = Duration::from_millis(8);
++const IDLE_HOUSEKEEPING_INTERVAL: Duration = Duration::from_millis(250);
 +const MAX_RECONNECT_INTERVAL: Duration = Duration::from_millis(64);
 +const DISPLAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 +const INPUT_BATCH: usize = 64;
@@ -2095,6 +2110,10 @@ index 0000000..5cb1ad1
 +    _egl: EGLDisplay,
 +    pub renderer: GlowRenderer,
 +    pub render_node: Option<DrmNode>,
++    loop_handle: LoopHandle<'static, State>,
++    render_ping: Ping,
++    data_source_token: Option<RegistrationToken>,
++    ready_source_token: Option<RegistrationToken>,
 +    selection_tx: std::sync::mpsc::SyncSender<()>,
 +    selection_rx: std::sync::mpsc::Receiver<()>,
 +    clipboard_tx: std::sync::mpsc::SyncSender<clipboard::ReadResult>,
@@ -2125,6 +2144,9 @@ index 0000000..5cb1ad1
 +    pub fn schedule_render(&mut self, output: &Output) {
 +        if let Some(session) = self.session_for_output_mut(output) {
 +            session.dirty = true;
++            if session.frame_state.target().is_some() {
++                self.render_ping.ping();
++            }
 +        }
 +    }
 +
@@ -2186,6 +2208,14 @@ index 0000000..5cb1ad1
 +    }
 +
 +    fn render_pending(&mut self, common: &mut Common) {
++        if common.shell.read().animations_going() {
++            self.primary.dirty = true;
++            for d in self.external_displays.values_mut() {
++                if let Some(session) = d.session.as_mut() {
++                    session.dirty = true;
++                }
++            }
++        }
 +        let renderer = &mut self.renderer;
 +        self.primary.try_render(renderer, common);
 +        for d in self.external_displays.values_mut() {
@@ -2193,6 +2223,118 @@ index 0000000..5cb1ad1
 +                session.try_render(renderer, common);
 +            }
 +        }
++    }
++
++    fn unregister_session_sources(&mut self) {
++        if let Some(token) = self.data_source_token.take() {
++            self.loop_handle.remove(token);
++        }
++        if let Some(token) = self.ready_source_token.take() {
++            self.loop_handle.remove(token);
++        }
++    }
++
++    fn register_fd_source(
++        handle: &LoopHandle<'static, State>,
++        fd: RawFd,
++        label: &str,
++    ) -> Option<RegistrationToken> {
++        struct BorrowedRawFd(RawFd);
++        impl AsFd for BorrowedRawFd {
++            fn as_fd(&self) -> BorrowedFd<'_> {
++                // SAFETY: Tokens are removed before the bridge drops or reopens FDs.
++                unsafe { BorrowedFd::borrow_raw(self.0) }
++            }
++        }
++        match handle.insert_source(
++            Generic::new(BorrowedRawFd(fd), Interest::READ, CalloopMode::Level),
++            |_, _, state| {
++                let _ = AnlandState::drive_session(state);
++                Ok(PostAction::Continue)
++            },
++        ) {
++            Ok(token) => Some(token),
++            Err(err) => {
++                warn!("anland: failed to watch {label} fd: {err:?}");
++                None
++            }
++        }
++    }
++
++    fn register_session_sources(&mut self) {
++        self.unregister_session_sources();
++        if !self.primary.client.connected() {
++            return;
++        }
++        if let Some(fd) = self.primary.client.data_fd() {
++            self.data_source_token = Self::register_fd_source(&self.loop_handle, fd, "data");
++        }
++        if let Some(fd) = self.primary.client.buffer_ready_fd() {
++            self.ready_source_token =
++                Self::register_fd_source(&self.loop_handle, fd, "buffer_ready");
++        }
++    }
++
++    fn drive_session(state: &mut State) -> bool {
++        let mut input_drained = false;
++        let (mut layout_changed, new_outputs) = match &mut state.backend {
++            BackendData::Anland(anland) => anland.poll(&mut state.common),
++            _ => return true,
++        };
++        if layout_changed {
++            AnlandState::on_output_layout_changed(state);
++            layout_changed = false;
++        }
++        for new_output in new_outputs {
++            state
++                .common
++                .output_configuration_state
++                .add_heads(std::iter::once(&new_output));
++            state.common.add_output(&new_output);
++            if let Err(err) = state.common.config.read_outputs(
++                &mut state.common.output_configuration_state,
++                &mut state.backend,
++                &state.common.shell,
++                &state.common.event_loop_handle,
++                &mut state.common.workspace_state.update(),
++                &state.common.xdg_activation_state,
++                state.common.startup_done.clone(),
++                &state.common.clock,
++            ) {
++                warn!("anland: external output config error: {err}");
++            }
++            state.common.refresh();
++        }
++        AnlandState::finish_removed_outputs(state);
++
++        if !AnlandState::advance_text_keyboard(state) {
++            let mut events = Vec::new();
++            if let BackendData::Anland(anland) = &mut state.backend {
++                let common = &mut state.common;
++                for _ in 0..INPUT_BATCH {
++                    let Some(event) = anland.poll_input(common, &mut layout_changed) else {
++                        input_drained = true;
++                        break;
++                    };
++                    events.push(event);
++                }
++            }
++            if layout_changed {
++                AnlandState::on_output_layout_changed(state);
++            }
++            AnlandState::process_input_events(state, events);
++            AnlandState::finish_removed_outputs(state);
++            AnlandState::start_text_keyboard(state);
++            if state.backend.anland().text_keyboard.is_none() {
++                AnlandState::dispatch_external_input(state);
++                AnlandState::finish_removed_outputs(state);
++            }
++        }
++
++        if let BackendData::Anland(anland) = &mut state.backend {
++            anland.render_pending(&mut state.common);
++        }
++        input_drained
 +    }
 +
 +    fn poll(&mut self, common: &mut Common) -> (bool, Vec<Output>) {
@@ -2300,6 +2442,7 @@ index 0000000..5cb1ad1
 +    }
 +
 +    fn on_session_lost(&mut self) {
++        self.unregister_session_sources();
 +        self.sent_scheduling_pid = None;
 +        self.sent_capture_mouse = None;
 +        self.display_response = None;
@@ -2363,6 +2506,7 @@ index 0000000..5cb1ad1
 +                .client
 +                .request_resources(ffi::SERVICE_TYPE_CAMERA, None);
 +        }
++        self.register_session_sources();
 +    }
 +
 +    fn read_and_forward_clipboard(&mut self, common: &Common) {
@@ -3120,12 +3264,7 @@ index 0000000..5cb1ad1
 +            let e = event.data;
 +            match e.type_ {
 +                client::PRESENTED => {
-+                    if self.frame_state.presented(e.commit_id)
-+                        == frame_state::FrameAction::Complete(e.commit_id)
-+                        && let Some(output) = self.output.as_ref()
-+                    {
-+                        common.send_frames(output, None);
-+                    }
++                    let _ = self.frame_state.presented(e.commit_id);
 +                }
 +                client::COMMIT_DROPPED => {
 +                    if self.frame_state.dropped(e.commit_id)
@@ -3141,11 +3280,9 @@ index 0000000..5cb1ad1
 +                            .frame_state
 +                            .target_ready(e.generation, e.index, e.count)
 +                            == frame_state::FrameAction::QueueRedraw
++                        && (self.frame_seq == 0 || common.shell.read().animations_going())
 +                    {
-+                        // Render when dirty or on first frame after target becomes available.
-+                        if self.frame_seq == 0 {
-+                            self.dirty = true;
-+                        }
++                        self.dirty = true;
 +                    }
 +                }
 +                client::OUTPUT_CHANGED if self.session_generation.is_some() => {
@@ -3339,6 +3476,7 @@ index 0000000..5cb1ad1
 +            self.client.drop_session();
 +            return;
 +        }
++        common.send_frames(&output, None);
 +
 +        if damage.is_some() {
 +            let mut feedback = common
@@ -3459,6 +3597,17 @@ index 0000000..5cb1ad1
 +        }
 +    }
 +
++    let (render_ping, render_source) =
++        ping::make_ping().map_err(|err| anyhow!("failed to create anland render ping: {err:?}"))?;
++    event_loop
++        .handle()
++        .insert_source(render_source, move |_, _, state| {
++            if let BackendData::Anland(anland) = &mut state.backend {
++                anland.render_pending(&mut state.common);
++            }
++        })
++        .map_err(|err| anyhow!("failed to insert anland render ping: {err:?}"))?;
++
 +    state.backend = BackendData::Anland(AnlandState {
 +        primary,
 +        external_displays: BTreeMap::new(),
@@ -3475,6 +3624,10 @@ index 0000000..5cb1ad1
 +        _egl: egl,
 +        renderer,
 +        render_node,
++        loop_handle: event_loop.handle(),
++        render_ping,
++        data_source_token: None,
++        ready_source_token: None,
 +        selection_tx,
 +        selection_rx,
 +        clipboard_tx,
@@ -3517,76 +3670,29 @@ index 0000000..5cb1ad1
 +    event_loop
 +        .handle()
 +        .insert_source(timer, move |_, _, state| {
-+            let mut input_drained = false;
-+            let (mut layout_changed, new_outputs) = match &mut state.backend {
-+                BackendData::Anland(anland) => anland.poll(&mut state.common),
-+                _ => return TimeoutAction::Drop,
-+            };
-+            if layout_changed {
-+                AnlandState::on_output_layout_changed(state);
-+                layout_changed = false;
-+            }
-+            for new_output in new_outputs {
-+                state
-+                    .common
-+                    .output_configuration_state
-+                    .add_heads(std::iter::once(&new_output));
-+                state.common.add_output(&new_output);
-+                if let Err(err) = state.common.config.read_outputs(
-+                    &mut state.common.output_configuration_state,
-+                    &mut state.backend,
-+                    &state.common.shell,
-+                    &state.common.event_loop_handle,
-+                    &mut state.common.workspace_state.update(),
-+                    &state.common.xdg_activation_state,
-+                    state.common.startup_done.clone(),
-+                    &state.common.clock,
-+                ) {
-+                    warn!("anland: external output config error: {err}");
-+                }
-+                state.common.refresh();
-+            }
-+            AnlandState::finish_removed_outputs(state);
-+
-+            if !AnlandState::advance_text_keyboard(state) {
-+                let mut events = Vec::new();
-+                if let BackendData::Anland(anland) = &mut state.backend {
-+                    let common = &mut state.common;
-+                    for _ in 0..INPUT_BATCH {
-+                        let Some(event) = anland.poll_input(common, &mut layout_changed) else {
-+                            input_drained = true;
-+                            break;
-+                        };
-+                        events.push(event);
-+                    }
-+                }
-+                if layout_changed {
-+                    AnlandState::on_output_layout_changed(state);
-+                }
-+                AnlandState::process_input_events(state, events);
-+                AnlandState::finish_removed_outputs(state);
-+                AnlandState::start_text_keyboard(state);
-+                if state.backend.anland().text_keyboard.is_none() {
-+                    AnlandState::dispatch_external_input(state);
-+                    AnlandState::finish_removed_outputs(state);
-+                }
-+            }
-+
-+            if let BackendData::Anland(anland) = &mut state.backend {
-+                anland.render_pending(&mut state.common);
-+            }
-+
++            let input_drained = AnlandState::drive_session(state);
 +            let backend = state.backend.anland();
-+            let busy = !input_drained
-+                || backend.primary.client.connected()
-+                || !backend.external_displays.is_empty()
-+                || !backend.retiring.is_empty()
++            let fd_watched =
++                backend.data_source_token.is_some() && backend.ready_source_token.is_some();
++            interval = if !input_drained
 +                || !backend.primary.pending_input_releases.is_empty()
 +                || backend.text_keyboard.is_some()
 +                || backend.pending_text.is_some()
++                || (backend.primary.client.connected() && !fd_watched)
++            {
++                POLL_INTERVAL
++            } else if !backend.external_displays.is_empty()
++                || !backend.retiring.is_empty()
++                || backend.clipboard_worker_running
++                || backend.clipboard_read_pending
 +                || backend.display_response.is_some()
-+                || backend.primary.dirty;
-+            interval = next_poll_interval(interval, busy);
++            {
++                ACTIVE_AUX_INTERVAL
++            } else if !backend.primary.client.connected() {
++                next_poll_interval(interval, false)
++            } else {
++                IDLE_HOUSEKEEPING_INTERVAL
++            };
 +            TimeoutAction::ToDuration(interval)
 +        })
 +        .map_err(|err| anyhow!("failed to insert anland poll timer: {err:?}"))?;
