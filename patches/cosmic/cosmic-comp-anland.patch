@@ -4157,7 +4157,7 @@ index fb72349..b1152f3 100644
  
      color = color * alpha;
 diff --git a/src/backend/render/wayland/blur_effect.rs b/src/backend/render/wayland/blur_effect.rs
-index b8a7935..28617e0 100644
+index b8a7935..12375c6 100644
 --- a/src/backend/render/wayland/blur_effect.rs
 +++ b/src/backend/render/wayland/blur_effect.rs
 @@ -15,7 +15,6 @@ use smithay::{
@@ -4183,20 +4183,48 @@ index b8a7935..28617e0 100644
  #[derive(Debug)]
  pub struct BlurState {
      pub id: Id,
-@@ -218,7 +225,11 @@ impl BlurElement {
+@@ -218,13 +225,38 @@ impl BlurElement {
          radii: [u8; 4],
          strength: usize,
      ) -> Result<Option<Self>, R::Error> {
 -        if strength == 0 || geometry.size.w == 0. || geometry.size.h == 0. {
++        static BLUR_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        static IS_ANLAND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        let is_anland = *IS_ANLAND.get_or_init(|| {
++            std::env::var_os("COSMIC_BACKEND").is_some_and(|v| v == "anland")
++                || std::env::var_os("ANLAND").is_some()
++        });
++        let blur_enabled = *BLUR_ENABLED.get_or_init(|| {
++            if std::env::var_os("COSMIC_DISABLE_BLUR").is_some_and(|v| v == "1") {
++                return false;
++            }
++            if std::env::var_os("COSMIC_ENABLE_BLUR").is_some_and(|v| v == "1") {
++                return true;
++            }
++            // Mid-frame framebuffer blur breaks tile-based rendering and drops opaque
++            // occlusion on Anland/Panfrost (~43 ms/frame). Allow opt-in via COSMIC_ENABLE_BLUR=1.
++            !is_anland
++        });
++
 +        if strength == 0
 +            || geometry.size.w == 0.
 +            || geometry.size.h == 0.
-+            || std::env::var_os("COSMIC_DISABLE_BLUR").is_some_and(|v| v == "1")
++            || !blur_enabled
 +        {
              return Ok(None);
          }
  
-@@ -376,6 +387,7 @@ where
+         let geo = geometry.to_physical_precise_round(output_scale);
+         let mut extended_geo = geo;
+-        let radius = BLUR_PARAMS[(strength + 2).min(MAX_STEPS - 1)].extended_radius as f64;
++        let mut radius = BLUR_PARAMS[(strength + 2).min(MAX_STEPS - 1)].extended_radius as f64;
++        if is_anland {
++            radius = radius.min(32.0);
++        }
+         extended_geo.loc -= Point::<f64, Physical>::new(radius, radius);
+         extended_geo.size += Size::<f64, Physical>::new(radius, radius).upscale(2.);
+ 
+@@ -376,6 +408,7 @@ where
          dst: Rectangle<i32, Physical>,
          cache: &UserDataMap,
      ) -> Result<(), <R>::Error> {
@@ -4204,7 +4232,7 @@ index b8a7935..28617e0 100644
          let transform = frame.transformation();
          let tex_size = self.src.to_i32_round();
          let glow_frame = <R as AsGlowRenderer>::glow_frame_mut(frame);
-@@ -407,15 +419,33 @@ where
+@@ -407,15 +440,33 @@ where
              texture_entry.as_ref().unwrap(),
          )
          .unwrap();
@@ -4244,7 +4272,7 @@ index b8a7935..28617e0 100644
  
          let mut textures = [&mut texture, &mut off_texture];
          render_blur(
-@@ -427,6 +457,11 @@ where
+@@ -427,6 +478,11 @@ where
          )
          .map_err(R::from_gles_error)?;
  
@@ -4256,7 +4284,7 @@ index b8a7935..28617e0 100644
          Ok(())
      }
  
-@@ -486,23 +521,30 @@ fn blit_from_active_fb(
+@@ -486,23 +542,30 @@ fn blit_from_active_fb(
      dst: Rectangle<i32, Physical>,
      transform: Transform,
      to_texture: &mut GlesTexture,
@@ -4298,7 +4326,7 @@ index b8a7935..28617e0 100644
  
      if transform != Transform::Normal {
          // We need to copy to a temporary texture to do an actual
-@@ -519,15 +561,13 @@ fn blit_from_active_fb(
+@@ -519,15 +582,13 @@ fn blit_from_active_fb(
              .create_buffer(Fourcc::Abgr8888, dst_buffer.size)?;
          let mut fb_tmp = renderer.as_mut().bind(&mut tmp_texture)?;
          std::mem::drop(renderer);
@@ -4315,7 +4343,7 @@ index b8a7935..28617e0 100644
          std::mem::drop(fb_tmp);
  
          // now we bind the target texture with `Transform::Normal`
-@@ -537,7 +577,6 @@ fn blit_from_active_fb(
+@@ -537,7 +598,6 @@ fn blit_from_active_fb(
          let mut frame = renderer
              .as_mut()
              .render(&mut fb, tex_size_phys, Transform::Normal)?;
@@ -4323,7 +4351,7 @@ index b8a7935..28617e0 100644
          Frame::render_texture_from_to(
              &mut frame,
              &tmp_texture,
-@@ -551,18 +590,12 @@ fn blit_from_active_fb(
+@@ -551,18 +611,12 @@ fn blit_from_active_fb(
              1.0,
          )?;
          std::mem::drop(tmp_texture);
@@ -4346,7 +4374,7 @@ index b8a7935..28617e0 100644
      }
  }
  
-@@ -629,9 +662,8 @@ fn render_blur(
+@@ -629,9 +683,8 @@ fn render_blur(
              gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_S, ffi::REPEAT as i32);
              gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_T, ffi::REPEAT as i32);
          })?;
@@ -4357,7 +4385,7 @@ index b8a7935..28617e0 100644
  
          textures.swap(0, 1);
      }
-@@ -692,9 +724,8 @@ fn render_blur(
+@@ -692,9 +745,8 @@ fn render_blur(
              gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_S, ffi::REPEAT as i32);
              gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_T, ffi::REPEAT as i32);
          })?;
