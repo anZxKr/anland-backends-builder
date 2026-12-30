@@ -1812,10 +1812,10 @@ index 0000000..a11431a
 +}
 diff --git a/src/backend/anland/mod.rs b/src/backend/anland/mod.rs
 new file mode 100644
-index 0000000..95fc2ba
+index 0000000..ede69c4
 --- /dev/null
 +++ b/src/backend/anland/mod.rs
-@@ -0,0 +1,1931 @@
+@@ -0,0 +1,1936 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +//! Anland backend: renders cosmic-comp directly into the Android consumer's dmabufs.
 +
@@ -3623,8 +3623,13 @@ index 0000000..95fc2ba
 +
 +    let egl = create_egl_display()?;
 +    let context = EGLContext::new(&egl).context("error creating EGL context")?;
-+    let mut renderer =
-+        unsafe { GlowRenderer::new(context) }.context("error creating GlowRenderer")?;
++    let mut capabilities = unsafe { GlowRenderer::supported_capabilities(&context) }
++        .context("error querying GlowRenderer capabilities")?;
++    // The Anland renderer uses a single unshared EGLContext; per-texture GL
++    // fence syncs fragment Panfrost tile batches across elements without benefit.
++    capabilities.retain(|cap| *cap != smithay::backend::renderer::gles::Capability::Fencing);
++    let mut renderer = unsafe { GlowRenderer::with_capabilities(context, capabilities) }
++        .context("error creating GlowRenderer")?;
 +    init_shaders(renderer.borrow_mut()).context("Failed to initialize cosmic shaders")?;
 +    let render_node = init_egl_client_side(dh, state, &renderer);
 +
@@ -4029,7 +4034,7 @@ index b9586b5..47f1d42 100644
              {
                  match x11::init_backend(dh, event_loop, state) {
 diff --git a/src/backend/render/mod.rs b/src/backend/render/mod.rs
-index 9ad6158..2cbb73f 100644
+index 9ad6158..446ae8f 100644
 --- a/src/backend/render/mod.rs
 +++ b/src/backend/render/mod.rs
 @@ -1581,6 +1581,7 @@ where
@@ -4051,23 +4056,25 @@ index 9ad6158..2cbb73f 100644
      let res = damage_tracker.render_output(
          renderer,
          target,
-@@ -1602,6 +1606,23 @@ where
+@@ -1602,6 +1606,25 @@ where
          &elements,
          CLEAR_COLOR, // TODO use a theme neutral color
      );
 +    let dt_dur = dt_start.elapsed();
 +
 +    if elems_dur + dt_dur > std::time::Duration::from_millis(20) {
-+        let dmg_len = res
-+            .as_ref()
-+            .ok()
-+            .and_then(|r| r.damage.as_ref())
-+            .map_or(0, |d| d.len());
++        let dmg_ref = res.as_ref().ok().and_then(|r| r.damage.as_ref());
++        let dmg_len = dmg_ref.map_or(0, |d| d.len());
++        let (dmg_w, dmg_h) = dmg_ref
++            .and_then(|d| d.first())
++            .map_or((0, 0), |r| (r.size.w, r.size.h));
 +        tracing::warn!(
 +            ?elems_dur,
 +            ?dt_dur,
 +            elem_count,
 +            dmg_len,
++            dmg_w,
++            dmg_h,
 +            age,
 +            "anland: slow render_workspace"
 +        );
@@ -4075,8 +4082,82 @@ index 9ad6158..2cbb73f 100644
  
      res.map(|res| (res, elements))
  }
+diff --git a/src/backend/render/shaders/shadow.frag b/src/backend/render/shaders/shadow.frag
+index fb72349..b1152f3 100644
+--- a/src/backend/render/shaders/shadow.frag
++++ b/src/backend/render/shaders/shadow.frag
+@@ -100,32 +100,47 @@ void main() {
+ 
+     vec4 color = shadow_color;
+ 
+-    float shadow_value;
+-    if (sigma < 0.1) {
+-        // With low enough sigma just draw a rounded rectangle.
+-        shadow_value = rounding_alpha(coords_geo.xy, geo_size, corner_radius);
+-    } else {
+-        shadow_value = roundedBoxShadow(
+-                vec2(0.0, 0.0),
+-                geo_size,
+-                coords_geo.xy,
+-                sigma,
+-                // FIXME: figure out how to blur with different corner radii.
+-                //
+-                // GTK seems to call blurring separately for the rect and for the 4 corners:
+-                // https://gitlab.gnome.org/GNOME/gtk/-/blob/gtk-4-16/gsk/gpu/shaders/gskgpuboxshadow.glsl
+-                corner_radius.z
+-            );
+-    }
+-    color = color * shadow_value;
+-
+-    // Cut out the inside of the window geometry if requested.
++    // Check window cutout first so interior pixels skip the 4-sample Gaussian/erf loop.
++    float inner_alpha = 0.0;
++    bool cut_out = false;
+     if (window_geo_size != vec2(0.0, 0.0)) {
+         if (0.0 <= coords_window_geo.x && coords_window_geo.x <= window_geo_size.x
+                 && 0.0 <= coords_window_geo.y && coords_window_geo.y <= window_geo_size.y) {
+-            float alpha = rounding_alpha(coords_window_geo.xy, window_geo_size, window_corner_radius);
+-            color = color * (1.0 - alpha);
++            inner_alpha = rounding_alpha(coords_window_geo.xy, window_geo_size, window_corner_radius);
++            if (inner_alpha >= 1.0) {
++                #if !defined(DEBUG_FLAGS)
++                discard;
++                #else
++                if (tint != 1.0) {
++                    discard;
++                }
++                cut_out = true;
++                #endif
++            }
++        }
++    }
++
++    if (cut_out) {
++        color = vec4(0.0);
++    } else {
++        float shadow_value;
++        if (sigma < 0.1) {
++            // With low enough sigma just draw a rounded rectangle.
++            shadow_value = rounding_alpha(coords_geo.xy, geo_size, corner_radius);
++        } else {
++            shadow_value = roundedBoxShadow(
++                    vec2(0.0, 0.0),
++                    geo_size,
++                    coords_geo.xy,
++                    sigma,
++                    // FIXME: figure out how to blur with different corner radii.
++                    //
++                    // GTK seems to call blurring separately for the rect and for the 4 corners:
++                    // https://gitlab.gnome.org/GNOME/gtk/-/blob/gtk-4-16/gsk/gpu/shaders/gskgpuboxshadow.glsl
++                    corner_radius.z
++                );
+         }
++        color = color * shadow_value * (1.0 - inner_alpha);
+     }
+ 
+     color = color * alpha;
 diff --git a/src/backend/render/wayland/blur_effect.rs b/src/backend/render/wayland/blur_effect.rs
-index b8a7935..044b4e0 100644
+index b8a7935..28617e0 100644
 --- a/src/backend/render/wayland/blur_effect.rs
 +++ b/src/backend/render/wayland/blur_effect.rs
 @@ -15,7 +15,6 @@ use smithay::{
@@ -4175,7 +4256,7 @@ index b8a7935..044b4e0 100644
          Ok(())
      }
  
-@@ -486,14 +521,14 @@ fn blit_from_active_fb(
+@@ -486,23 +521,30 @@ fn blit_from_active_fb(
      dst: Rectangle<i32, Physical>,
      transform: Transform,
      to_texture: &mut GlesTexture,
@@ -4185,14 +4266,39 @@ index b8a7935..044b4e0 100644
      let tex_size_phys = tex_size.to_logical(1, Transform::Normal).to_physical(1);
      let fb_size = frame.output_size();
  
++    let blit_dst = src
++        .to_logical(1., Transform::Normal, &Size::default())
++        .to_physical(1.)
++        .to_i32_round();
++
      let mut renderer = frame.renderer();
      let mut fb = renderer.as_mut().bind(to_texture)?;
 -    let sync = {
-+    let _ = {
-         let mut subframe = renderer
-             .as_mut()
-             .render(&mut fb, tex_size_phys, Transform::Normal)?;
-@@ -519,15 +554,13 @@ fn blit_from_active_fb(
+-        let mut subframe = renderer
+-            .as_mut()
+-            .render(&mut fb, tex_size_phys, Transform::Normal)?;
+-        subframe.clear(
+-            Color32F::TRANSPARENT,
+-            &[Rectangle::from_size(tex_size_phys)],
+-        )?;
+-        subframe.finish()?
+-    };
++    if transform != Transform::Normal || blit_dst != Rectangle::from_size(tex_size_phys) {
++        let _ = {
++            let mut subframe = renderer
++                .as_mut()
++                .render(&mut fb, tex_size_phys, Transform::Normal)?;
++            subframe.clear(
++                Color32F::TRANSPARENT,
++                &[Rectangle::from_size(tex_size_phys)],
++            )?;
++            subframe.finish()?
++        };
++    }
+ 
+     if transform != Transform::Normal {
+         // We need to copy to a temporary texture to do an actual
+@@ -519,15 +561,13 @@ fn blit_from_active_fb(
              .create_buffer(Fourcc::Abgr8888, dst_buffer.size)?;
          let mut fb_tmp = renderer.as_mut().bind(&mut tmp_texture)?;
          std::mem::drop(renderer);
@@ -4209,7 +4315,7 @@ index b8a7935..044b4e0 100644
          std::mem::drop(fb_tmp);
  
          // now we bind the target texture with `Transform::Normal`
-@@ -537,7 +570,6 @@ fn blit_from_active_fb(
+@@ -537,7 +577,6 @@ fn blit_from_active_fb(
          let mut frame = renderer
              .as_mut()
              .render(&mut fb, tex_size_phys, Transform::Normal)?;
@@ -4217,7 +4323,7 @@ index b8a7935..044b4e0 100644
          Frame::render_texture_from_to(
              &mut frame,
              &tmp_texture,
-@@ -551,18 +583,19 @@ fn blit_from_active_fb(
+@@ -551,18 +590,12 @@ fn blit_from_active_fb(
              1.0,
          )?;
          std::mem::drop(tmp_texture);
@@ -4228,15 +4334,14 @@ index b8a7935..044b4e0 100644
          std::mem::drop(renderer);
 -        frame.wait(&sync)?;
 -        frame.blit_to(
-+        let _ = frame.blit_to(
-             &mut fb,
-             dst,
-             src.to_logical(1., Transform::Normal, &Size::default())
-                 .to_physical(1.)
-                 .to_i32_round(),
-             TextureFilter::Linear,
+-            &mut fb,
+-            dst,
+-            src.to_logical(1., Transform::Normal, &Size::default())
+-                .to_physical(1.)
+-                .to_i32_round(),
+-            TextureFilter::Linear,
 -        )
-+        )?;
++        let _ = frame.blit_to(&mut fb, dst, blit_dst, TextureFilter::Linear)?;
 +        Ok(())
      }
  }
