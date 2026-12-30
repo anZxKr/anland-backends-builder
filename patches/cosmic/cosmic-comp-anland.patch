@@ -1812,10 +1812,10 @@ index 0000000..a11431a
 +}
 diff --git a/src/backend/anland/mod.rs b/src/backend/anland/mod.rs
 new file mode 100644
-index 0000000..fd88993
+index 0000000..95fc2ba
 --- /dev/null
 +++ b/src/backend/anland/mod.rs
-@@ -0,0 +1,1883 @@
+@@ -0,0 +1,1931 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +//! Anland backend: renders cosmic-comp directly into the Android consumer's dmabufs.
 +
@@ -2061,6 +2061,7 @@ index 0000000..fd88993
 +    size_adapt_cooldown_until: u64,
 +    frame_seq: u64,
 +    dirty: bool,
++    logged_fence: bool,
 +    buffer_last_rendered_frame: [u64; ffi::MAX_BUFS],
 +    consumer_dmabufs: [Option<Dmabuf>; ffi::MAX_BUFS],
 +}
@@ -2469,7 +2470,9 @@ index 0000000..fd88993
 +        self.text_keyboard = None;
 +        self.primary.pending_size = None;
 +        self.primary.size_adapt_cooldown_until = 0;
++        self.primary.frame_seq = 0;
 +        self.primary.dirty = true;
++        self.primary.logged_fence = false;
 +        self.primary.consumer_dmabufs = [const { None }; ffi::MAX_BUFS];
 +        self.primary.buffer_last_rendered_frame = [u64::MAX; ffi::MAX_BUFS];
 +    }
@@ -2497,7 +2500,9 @@ index 0000000..fd88993
 +        self.primary.consumer_dmabufs = [const { None }; ffi::MAX_BUFS];
 +        self.primary.pending_size = None;
 +        self.primary.size_adapt_cooldown_until = 0;
++        self.primary.frame_seq = 0;
 +        self.primary.dirty = true;
++        self.primary.logged_fence = false;
 +        #[cfg(have_anland_audio)]
 +        unsafe {
 +            ffi::anland_audio_set_fd(self.primary.client.audio_fd());
@@ -2940,6 +2945,11 @@ index 0000000..fd88993
 +                    | SeatInputEvent::PointerMotionAbsolute { .. }
 +                    | SeatInputEvent::PointerButton { .. }
 +                    | SeatInputEvent::PointerAxis { .. }
++                    | SeatInputEvent::TouchDown { .. }
++                    | SeatInputEvent::TouchMotion { .. }
++                    | SeatInputEvent::TouchUp { .. }
++                    | SeatInputEvent::TouchCancel { .. }
++                    | SeatInputEvent::TouchFrame { .. }
 +                    | SeatInputEvent::TabletToolAxis { .. }
 +                    | SeatInputEvent::TabletToolProximity { .. }
 +                    | SeatInputEvent::TabletToolTip { .. }
@@ -3119,6 +3129,7 @@ index 0000000..fd88993
 +            size_adapt_cooldown_until: 0,
 +            frame_seq: 0,
 +            dirty: true,
++            logged_fence: false,
 +            buffer_last_rendered_frame: [u64::MAX; ffi::MAX_BUFS],
 +            consumer_dmabufs: [const { None }; ffi::MAX_BUFS],
 +        }
@@ -3269,9 +3280,11 @@ index 0000000..fd88993
 +                client::COMMIT_DROPPED => {
 +                    if self.frame_state.dropped(e.commit_id)
 +                        == frame_state::FrameAction::Cancel(e.commit_id)
-+                        && let Some(output) = self.output.as_ref()
 +                    {
-+                        common.send_frames(output, None);
++                        self.dirty = true;
++                        if let Some(output) = self.output.as_ref() {
++                            common.send_frames(output, None);
++                        }
 +                    }
 +                }
 +                client::RENDER_TARGET_READY => {
@@ -3398,7 +3411,9 @@ index 0000000..fd88993
 +            frame.wrapping_sub(self.buffer_last_rendered_frame[idx]) as usize
 +        };
 +
++        let total_start = Instant::now();
 +        let damage_tracker = self.damage_tracker.as_mut().unwrap();
++        let bind_start = Instant::now();
 +        let mut fb = match renderer.bind(&mut dmabuf) {
 +            Ok(fb) => fb,
 +            Err(err) => {
@@ -3409,6 +3424,8 @@ index 0000000..fd88993
 +                return;
 +            }
 +        };
++        let bind_dur = bind_start.elapsed();
++        let render_start = Instant::now();
 +        let res = match render::render_output(
 +            None,
 +            renderer,
@@ -3434,6 +3451,7 @@ index 0000000..fd88993
 +                return;
 +            }
 +        };
++        let render_dur = render_start.elapsed();
 +        let RenderOutputResult {
 +            sync,
 +            damage,
@@ -3445,11 +3463,26 @@ index 0000000..fd88993
 +        common.update_primary_output(&output, &states);
 +        common.send_dmabuf_feedback(&output, &states, |_| None);
 +
-+        let fence = if sync.is_exportable() {
-+            sync.export()
-+        } else {
-+            None
-+        };
++        if damage.is_none() && self.frame_seq > 0 {
++            // Nothing changed since this buffer (and the presented buffer) was rendered;
++            // skip submitting an empty flip so we don't burn a 16ms consumer vblank.
++            common.send_frames(&output, None);
++            self.dirty = false;
++            self.consumer_dmabufs[idx] = Some(dmabuf);
++            return;
++        }
++
++        let sync_start = Instant::now();
++        let exportable = sync.is_exportable();
++        let fence = if exportable { sync.export() } else { None };
++        if !self.logged_fence {
++            self.logged_fence = true;
++            info!(
++                exportable,
++                exported = fence.is_some(),
++                "anland: render fence sync mode"
++            );
++        }
 +        if fence.is_none()
 +            && let Err(err) = sync.wait()
 +        {
@@ -3461,7 +3494,9 @@ index 0000000..fd88993
 +            }
 +            return;
 +        }
++        let sync_dur = sync_start.elapsed();
 +
++        let submit_start = Instant::now();
 +        let commit_id = match self.client.submit(generation, index, fence.as_ref()) {
 +            Ok(id) => id,
 +            Err(err) => {
@@ -3475,6 +3510,19 @@ index 0000000..fd88993
 +            self.consumer_dmabufs[idx] = Some(dmabuf);
 +            self.client.drop_session();
 +            return;
++        }
++        let submit_dur = submit_start.elapsed();
++        let total_dur = total_start.elapsed();
++        if total_dur > Duration::from_millis(25) {
++            warn!(
++                ?bind_dur,
++                ?render_dur,
++                ?sync_dur,
++                ?submit_dur,
++                ?total_dur,
++                fence = fence.is_some(),
++                "anland: slow frame render"
++            );
 +        }
 +        common.send_frames(&output, None);
 +
@@ -3980,6 +4028,161 @@ index b9586b5..47f1d42 100644
                  || std::env::var_os("WAYLAND_DISPLAY").is_some()
              {
                  match x11::init_backend(dh, event_loop, state) {
+diff --git a/src/backend/render/wayland/blur_effect.rs b/src/backend/render/wayland/blur_effect.rs
+index b8a7935..1e3939b 100644
+--- a/src/backend/render/wayland/blur_effect.rs
++++ b/src/backend/render/wayland/blur_effect.rs
+@@ -15,7 +15,6 @@ use smithay::{
+                 GlesError, GlesFrame, GlesRenderer, GlesTexProgram, GlesTexture, Uniform,
+                 UniformName, UniformType, UniformValue, ffi,
+             },
+-            sync::SyncPoint,
+             utils::{CommitCounter, DamageSet},
+         },
+     },
+@@ -117,6 +116,14 @@ impl BlurShaders {
+ 
+ type BlurTexture<T> = Mutex<Option<T>>;
+ 
++struct BlurOffscreenTexture<T>(Mutex<Option<T>>);
++
++impl<T> Default for BlurOffscreenTexture<T> {
++    fn default() -> Self {
++        Self(Mutex::new(None))
++    }
++}
++
+ #[derive(Debug)]
+ pub struct BlurState {
+     pub id: Id,
+@@ -407,15 +414,33 @@ where
+             texture_entry.as_ref().unwrap(),
+         )
+         .unwrap();
+-        let mut off_texture = renderer
+-            .as_mut()
+-            .create_buffer(Fourcc::Abgr8888, tex_size)
+-            .map_err(R::from_gles_error)?;
++
++        let off_texture_ref = cache.get_or_insert_threadsafe(BlurOffscreenTexture::<R::TextureId>::default);
++        let mut off_entry = off_texture_ref.0.lock().unwrap();
++        if off_entry.as_ref().is_some_and(|tex| {
++            tex.size() != tex_size
++                || R::tex_to_gl(&renderer.as_ref().context_id(), tex).is_none()
++        }) {
++            off_entry.take();
++        }
++        if off_entry.is_none() {
++            let gl_texture = renderer
++                .as_mut()
++                .create_buffer(Fourcc::Abgr8888, tex_size)
++                .map_err(R::from_gles_error)?;
++            *off_entry = Some(R::tex_from_gl(&renderer.as_ref().context_id(), gl_texture));
++        }
++        let mut off_texture = R::tex_to_gl(
++            &renderer.as_ref().context_id(),
++            off_entry.as_ref().unwrap(),
++        )
++        .unwrap();
+         std::mem::drop(renderer);
+ 
+-        let sync = blit_from_active_fb(gles_frame, src, dst, transform, &mut texture)
++        // All blur FBO passes execute in order on the same GLES context; avoiding
++        // mid-frame sync waits prevents stalling the compositor thread behind client GPU queues.
++        blit_from_active_fb(gles_frame, src, dst, transform, &mut texture)
+             .map_err(R::from_gles_error)?;
+-        gles_frame.wait(&sync).map_err(R::from_gles_error)?;
+ 
+         let mut textures = [&mut texture, &mut off_texture];
+         render_blur(
+@@ -486,14 +511,14 @@ fn blit_from_active_fb(
+     dst: Rectangle<i32, Physical>,
+     transform: Transform,
+     to_texture: &mut GlesTexture,
+-) -> Result<SyncPoint, GlesError> {
++) -> Result<(), GlesError> {
+     let tex_size = to_texture.size();
+     let tex_size_phys = tex_size.to_logical(1, Transform::Normal).to_physical(1);
+     let fb_size = frame.output_size();
+ 
+     let mut renderer = frame.renderer();
+     let mut fb = renderer.as_mut().bind(to_texture)?;
+-    let sync = {
++    let _ = {
+         let mut subframe = renderer
+             .as_mut()
+             .render(&mut fb, tex_size_phys, Transform::Normal)?;
+@@ -519,15 +544,13 @@ fn blit_from_active_fb(
+             .create_buffer(Fourcc::Abgr8888, dst_buffer.size)?;
+         let mut fb_tmp = renderer.as_mut().bind(&mut tmp_texture)?;
+         std::mem::drop(renderer);
+-        frame.wait(&sync)?;
+ 
+-        let sync = frame.blit_to(
++        let _ = frame.blit_to(
+             &mut fb_tmp,
+             dst_phys,
+             Rectangle::from_size(dst_phys.size),
+             TextureFilter::Linear,
+         )?;
+-        frame.wait(&sync)?;
+         std::mem::drop(fb_tmp);
+ 
+         // now we bind the target texture with `Transform::Normal`
+@@ -537,7 +560,6 @@ fn blit_from_active_fb(
+         let mut frame = renderer
+             .as_mut()
+             .render(&mut fb, tex_size_phys, Transform::Normal)?;
+-        frame.wait(&sync)?;
+         Frame::render_texture_from_to(
+             &mut frame,
+             &tmp_texture,
+@@ -551,18 +573,19 @@ fn blit_from_active_fb(
+             1.0,
+         )?;
+         std::mem::drop(tmp_texture);
+-        frame.finish()
++        let _ = frame.finish()?;
++        Ok(())
+     } else {
+         std::mem::drop(renderer);
+-        frame.wait(&sync)?;
+-        frame.blit_to(
++        let _ = frame.blit_to(
+             &mut fb,
+             dst,
+             src.to_logical(1., Transform::Normal, &Size::default())
+                 .to_physical(1.)
+                 .to_i32_round(),
+             TextureFilter::Linear,
+-        )
++        )?;
++        Ok(())
+     }
+ }
+ 
+@@ -629,9 +652,8 @@ fn render_blur(
+             gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_S, ffi::REPEAT as i32);
+             gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_T, ffi::REPEAT as i32);
+         })?;
+-        let sync = frame.finish()?;
++        let _ = frame.finish()?;
+         std::mem::drop(fb);
+-        renderer.wait(&sync)?;
+ 
+         textures.swap(0, 1);
+     }
+@@ -692,9 +714,8 @@ fn render_blur(
+             gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_S, ffi::REPEAT as i32);
+             gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_T, ffi::REPEAT as i32);
+         })?;
+-        let sync = frame.finish()?;
++        let _ = frame.finish()?;
+         std::mem::drop(fb);
+-        renderer.wait(&sync)?;
+ 
+         textures.swap(0, 1);
+     }
 diff --git a/src/input/mod.rs b/src/input/mod.rs
 index 496fa07..f332f4a 100644
 --- a/src/input/mod.rs
