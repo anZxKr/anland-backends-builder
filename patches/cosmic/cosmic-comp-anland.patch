@@ -4028,8 +4028,55 @@ index b9586b5..47f1d42 100644
                  || std::env::var_os("WAYLAND_DISPLAY").is_some()
              {
                  match x11::init_backend(dh, event_loop, state) {
+diff --git a/src/backend/render/mod.rs b/src/backend/render/mod.rs
+index 9ad6158..2cbb73f 100644
+--- a/src/backend/render/mod.rs
++++ b/src/backend/render/mod.rs
+@@ -1581,6 +1581,7 @@ where
+         Vec::new()
+     };
+ 
++    let elems_start = std::time::Instant::now();
+     elements.extend(workspace_elements(
+         gpu,
+         renderer,
+@@ -1594,7 +1595,10 @@ where
+         element_filter,
+         None,
+     )?);
++    let elems_dur = elems_start.elapsed();
++    let elem_count = elements.len();
+ 
++    let dt_start = std::time::Instant::now();
+     let res = damage_tracker.render_output(
+         renderer,
+         target,
+@@ -1602,6 +1606,23 @@ where
+         &elements,
+         CLEAR_COLOR, // TODO use a theme neutral color
+     );
++    let dt_dur = dt_start.elapsed();
++
++    if elems_dur + dt_dur > std::time::Duration::from_millis(20) {
++        let dmg_len = res
++            .as_ref()
++            .ok()
++            .and_then(|r| r.damage.as_ref())
++            .map_or(0, |d| d.len());
++        tracing::warn!(
++            ?elems_dur,
++            ?dt_dur,
++            elem_count,
++            dmg_len,
++            age,
++            "anland: slow render_workspace"
++        );
++    }
+ 
+     res.map(|res| (res, elements))
+ }
 diff --git a/src/backend/render/wayland/blur_effect.rs b/src/backend/render/wayland/blur_effect.rs
-index b8a7935..1e3939b 100644
+index b8a7935..044b4e0 100644
 --- a/src/backend/render/wayland/blur_effect.rs
 +++ b/src/backend/render/wayland/blur_effect.rs
 @@ -15,7 +15,6 @@ use smithay::{
@@ -4055,7 +4102,28 @@ index b8a7935..1e3939b 100644
  #[derive(Debug)]
  pub struct BlurState {
      pub id: Id,
-@@ -407,15 +414,33 @@ where
+@@ -218,7 +225,11 @@ impl BlurElement {
+         radii: [u8; 4],
+         strength: usize,
+     ) -> Result<Option<Self>, R::Error> {
+-        if strength == 0 || geometry.size.w == 0. || geometry.size.h == 0. {
++        if strength == 0
++            || geometry.size.w == 0.
++            || geometry.size.h == 0.
++            || std::env::var_os("COSMIC_DISABLE_BLUR").is_some_and(|v| v == "1")
++        {
+             return Ok(None);
+         }
+ 
+@@ -376,6 +387,7 @@ where
+         dst: Rectangle<i32, Physical>,
+         cache: &UserDataMap,
+     ) -> Result<(), <R>::Error> {
++        let blur_start = std::time::Instant::now();
+         let transform = frame.transformation();
+         let tex_size = self.src.to_i32_round();
+         let glow_frame = <R as AsGlowRenderer>::glow_frame_mut(frame);
+@@ -407,15 +419,33 @@ where
              texture_entry.as_ref().unwrap(),
          )
          .unwrap();
@@ -4095,7 +4163,19 @@ index b8a7935..1e3939b 100644
  
          let mut textures = [&mut texture, &mut off_texture];
          render_blur(
-@@ -486,14 +511,14 @@ fn blit_from_active_fb(
+@@ -427,6 +457,11 @@ where
+         )
+         .map_err(R::from_gles_error)?;
+ 
++        let blur_dur = blur_start.elapsed();
++        if blur_dur > std::time::Duration::from_millis(5) {
++            tracing::warn!(?blur_dur, ?tex_size, passes = self.passes, "anland: slow blur capture");
++        }
++
+         Ok(())
+     }
+ 
+@@ -486,14 +521,14 @@ fn blit_from_active_fb(
      dst: Rectangle<i32, Physical>,
      transform: Transform,
      to_texture: &mut GlesTexture,
@@ -4112,7 +4192,7 @@ index b8a7935..1e3939b 100644
          let mut subframe = renderer
              .as_mut()
              .render(&mut fb, tex_size_phys, Transform::Normal)?;
-@@ -519,15 +544,13 @@ fn blit_from_active_fb(
+@@ -519,15 +554,13 @@ fn blit_from_active_fb(
              .create_buffer(Fourcc::Abgr8888, dst_buffer.size)?;
          let mut fb_tmp = renderer.as_mut().bind(&mut tmp_texture)?;
          std::mem::drop(renderer);
@@ -4129,7 +4209,7 @@ index b8a7935..1e3939b 100644
          std::mem::drop(fb_tmp);
  
          // now we bind the target texture with `Transform::Normal`
-@@ -537,7 +560,6 @@ fn blit_from_active_fb(
+@@ -537,7 +570,6 @@ fn blit_from_active_fb(
          let mut frame = renderer
              .as_mut()
              .render(&mut fb, tex_size_phys, Transform::Normal)?;
@@ -4137,7 +4217,7 @@ index b8a7935..1e3939b 100644
          Frame::render_texture_from_to(
              &mut frame,
              &tmp_texture,
-@@ -551,18 +573,19 @@ fn blit_from_active_fb(
+@@ -551,18 +583,19 @@ fn blit_from_active_fb(
              1.0,
          )?;
          std::mem::drop(tmp_texture);
@@ -4161,7 +4241,7 @@ index b8a7935..1e3939b 100644
      }
  }
  
-@@ -629,9 +652,8 @@ fn render_blur(
+@@ -629,9 +662,8 @@ fn render_blur(
              gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_S, ffi::REPEAT as i32);
              gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_T, ffi::REPEAT as i32);
          })?;
@@ -4172,7 +4252,7 @@ index b8a7935..1e3939b 100644
  
          textures.swap(0, 1);
      }
-@@ -692,9 +714,8 @@ fn render_blur(
+@@ -692,9 +724,8 @@ fn render_blur(
              gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_S, ffi::REPEAT as i32);
              gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_T, ffi::REPEAT as i32);
          })?;
@@ -4353,6 +4433,29 @@ index e88f00c..dae0212 100644
                  _ => None,
              },
              evlh: self.common.event_loop_handle.clone(),
+diff --git a/src/utils/iced/mod.rs b/src/utils/iced/mod.rs
+index f672abd..41dce32 100644
+--- a/src/utils/iced/mod.rs
++++ b/src/utils/iced/mod.rs
+@@ -1111,6 +1111,7 @@ impl<P: Program + Send + 'static> IcedElement<P> {
+                 let mut clip_mask = tiny_skia::Mask::new(size.w as u32, size.h as u32).unwrap();
+                 let theme = &internal_ref.theme;
+ 
++                let iced_start = std::time::Instant::now();
+                 _ = buffer.render().draw(|buf| {
+                     let mut pixels =
+                         tiny_skia::PixmapMut::from_bytes(buf, size.w as u32, size.h as u32)
+@@ -1186,6 +1187,10 @@ impl<P: Program + Send + 'static> IcedElement<P> {
+ 
+                     Result::<_, ()>::Ok(damage)
+                 });
++                let iced_dur = iced_start.elapsed();
++                if iced_dur > std::time::Duration::from_millis(5) {
++                    tracing::warn!(?iced_dur, ?size, "anland: slow iced element draw");
++                }
+ 
+                 // trim the shape cache
+                 {
 diff --git a/src/utils/prelude.rs b/src/utils/prelude.rs
 index fbf5653..faf6aa3 100644
 --- a/src/utils/prelude.rs
